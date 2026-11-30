@@ -7,17 +7,19 @@ function ensureDir(dir) {
   return dir;
 }
 
-const INVALID_CHARS_RE = /[<>:"/\\|?*\x00-\x1F]/g;
-const RESERVED_NAMES_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+const { DEVICE_NAME_RE } = require('./safe');
 
+const INVALID_CHARS_RE = /[<>:"/\\|?*\x00-\x1F]/g;
+
+// Trailing dots/spaces are stripped AFTER cutting to 60 characters: the cut can leave "name." behind, and Windows would create "name".
 function slugifyInstanceName(name) {
-  let cleaned = (name || '')
+  let cleaned = String(name || '')
     .replace(INVALID_CHARS_RE, '')
     .trim()
-    .replace(/\.+$/, '')
     .slice(0, 60)
+    .replace(/[. ]+$/, '')
     .trim();
-  if (!cleaned || RESERVED_NAMES_RE.test(cleaned)) cleaned = 'Сборка';
+  if (!cleaned || DEVICE_NAME_RE.test(cleaned)) cleaned = 'Сборка';
   return cleaned;
 }
 
@@ -207,6 +209,14 @@ function instanceGameDir(id) {
   return ensureDir(path.join(instanceDir(id), '.minecraft'));
 }
 
+// instanceGameDir() of an id that is not in the list yet is the folder of a build being created (installers and duplicate call it before
+// the record exists) and creates instances/<id>. A request from the window always names an existing build: this one refuses the rest,
+// so a made-up UUID neither creates folders nor reaches somebody's leftover folder.
+function knownInstanceGameDir(id) {
+  if (typeof id !== 'string' || !instancesSnapshot().some((i) => i.id === id)) throw new Error('Сборка не найдена');
+  return instanceGameDir(id);
+}
+
 module.exports = {
   ensureDir,
   slugifyInstanceName,
@@ -225,5 +235,6 @@ module.exports = {
   instancesDir,
   instanceDir,
   instanceGameDir,
+  knownInstanceGameDir,
   externalGameDirOf,
 };

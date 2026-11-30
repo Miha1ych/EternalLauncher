@@ -5,7 +5,9 @@ export const MEM_FLOOR = 512;
 // use — giving Java the whole machine's RAM leaves Windows nothing to work
 // with and the game gets swapped out or killed instead of running faster.
 export function memoryCap(totalMb) {
-  return Math.max(4096, Math.floor((totalMb * 0.75) / MEM_STEP) * MEM_STEP);
+  // 4 ГБ - нижняя планка потолка, но не выше всей памяти машины (на ПК с 2-4 ГБ иначе потолок больше самой памяти)
+  const wanted = Math.max(4096, Math.floor((totalMb * 0.75) / MEM_STEP) * MEM_STEP);
+  return Math.min(wanted, Math.floor(totalMb / MEM_STEP) * MEM_STEP);
 }
 
 export function formatMb(mb) {

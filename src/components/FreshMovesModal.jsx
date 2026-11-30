@@ -4,6 +4,7 @@ import { SkinViewer, IdleAnimation } from 'skinview3d';
 import { CloseIcon } from './Icons.jsx';
 import { attachFreshEyes } from '../utils/freshEyes.js';
 import { saveFreshLook, useFreshLook } from '../utils/useFreshLook.js';
+import { disposeViewer } from '../utils/disposeViewer.js';
 
 // Fresh Moves (правый клик по персонажу → «Fresh Moves»): глаза скина и установка пака в сборки.
 // Глаза рисует скин: в свободных углах его текстуры лежат пиксели белка, зрачка, бровей, а пак вместе с модами Entity Model Features и
@@ -28,13 +29,19 @@ function Preview({ skinUrl, skinVariant, look, onInfo }) {
     viewerRef.current = viewer;
     const eyes = attachFreshEyes(viewer, { onInfo });
     eyesRef.current = eyes;
-    return () => { eyes.dispose(); eyesRef.current = null; viewer.dispose(); viewerRef.current = null; };
+    return () => { eyes.dispose(); eyesRef.current = null; disposeViewer(viewer); viewerRef.current = null; };
   }, []);
 
+  // Загрузки скина идут по очереди, устаревшая пропускается (медленный ответ не ложится поверх нового скина)
+  const skinLoadRef = useRef(Promise.resolve());
   useEffect(() => {
     const viewer = viewerRef.current;
-    if (!viewer || !skinUrl) return;
-    viewer.loadSkin(skinUrl, { model: skinVariant === 'slim' ? 'slim' : 'default' }).catch(() => {});
+    if (!viewer || !skinUrl) return undefined;
+    let alive = true;
+    skinLoadRef.current = skinLoadRef.current.then(() => (alive
+      ? viewer.loadSkin(skinUrl, { model: skinVariant === 'slim' ? 'slim' : 'default' }).catch(() => {})
+      : undefined));
+    return () => { alive = false; };
   }, [skinUrl, skinVariant]);
 
   useEffect(() => { eyesRef.current?.update(look); }, [look]);

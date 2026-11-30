@@ -1,13 +1,16 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { translateDom, restoreDom } from '../utils/translateDom.js';
 
 // Sanitised rich text (already-safe HTML) with an optional "translate to
 // Russian" toggle. Links open in the system browser.
-export default function RichContent({ html, translatable = true, compact = false, protect = [] }) {
+export default function RichContent({ html, translatable = true, compact = false, protect = [], toolbarBelow = false }) {
   const ref = useRef(null);
   const [state, setState] = useState('idle'); // idle | working | done | error
   const [progress, setProgress] = useState(null);
   const [error, setError] = useState(null);
+
+  // Новый html (другой проект/вкладка) - это уже не переведенный текст: кнопка снова «Перевести».
+  useEffect(() => { setState('idle'); setError(null); }, [html]);
 
   async function toggle() {
     const root = ref.current;
@@ -32,20 +35,23 @@ export default function RichContent({ html, translatable = true, compact = false
     if (href && /^(https?:|mailto:)/i.test(href)) window.api.shell.openExternal(href);
   }
 
+  const toolbar = translatable && html && (
+    <div className={`rich-toolbar${toolbarBelow ? ' below' : ''}`}>
+      <button className="btn" onClick={toggle} disabled={state === 'working'}>
+        {state === 'working'
+          ? `Перевод… ${progress ? `${progress.done}/${progress.total}` : ''}`
+          : state === 'done' ? 'Показать оригинал' : 'Перевести на русский'}
+      </button>
+      {state === 'done' && <span className="hint-text">Машинный перевод — может быть неточным.</span>}
+      {state === 'error' && <span className="error-text">Не удалось перевести: {error}</span>}
+    </div>
+  );
+
   return (
     <div className={`rich-wrap ${compact ? 'compact' : ''}`}>
-      {translatable && html && (
-        <div className="rich-toolbar">
-          <button className="btn" onClick={toggle} disabled={state === 'working'}>
-            {state === 'working'
-              ? `Перевод… ${progress ? `${progress.done}/${progress.total}` : ''}`
-              : state === 'done' ? 'Показать оригинал' : 'Перевести на русский'}
-          </button>
-          {state === 'done' && <span className="hint-text">Машинный перевод — может быть неточным.</span>}
-          {state === 'error' && <span className="error-text">Не удалось перевести: {error}</span>}
-        </div>
-      )}
+      {!toolbarBelow && toolbar}
       <div ref={ref} className="rich" onClick={onClick} dangerouslySetInnerHTML={{ __html: html || '' }} />
+      {toolbarBelow && toolbar}
     </div>
   );
 }

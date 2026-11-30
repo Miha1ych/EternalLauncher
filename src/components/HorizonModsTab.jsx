@@ -2,6 +2,8 @@
 // shader packs and resource packs in the game folder, the Horizon mod catalog, and drag-and-drop install.
 // Java mods (Fabric/Forge/.jar) don't run on Horizon, so the usual Modrinth/CurseForge content tab isn't shown for it.
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { renderMarkdown } from '../utils/richText.js';
+import RichContent from './RichContent.jsx';
 import {
   SearchIcon, UploadIcon, DownloadIcon, RefreshIcon, TrashIcon, BoxIcon,
 } from './Icons.jsx';
@@ -16,17 +18,46 @@ const GROUPS = [
   ['resourcepack', 'Ресурспаки'],
 ];
 
+function NativeWarning() {
+  return (
+    <div className="update-bar" role="note" style={{ display: 'block', marginBottom: 12 }}>
+      <strong>Устанавливайте только моды, которым доверяете.</strong>{' '}
+      Нативные моды выполняют код на вашем компьютере. Вредоносный мод может получить доступ к вашим файлам и данным аккаунтов.
+      {' '}Проверяйте автора и источник перед установкой.
+    </div>
+  );
+}
+
 // A project's picture from the registry, or the plain box when there is none (or it fails to load).
 function ModIcon({ src }) {
-  const [failed, setFailed] = useState(false);
-  if (!src || failed) return <div className="content-row-icon placeholder"><BoxIcon width={20} height={20} /></div>;
-  return <img className="content-row-icon" src={src} alt="" loading="lazy" draggable={false} onError={() => setFailed(true)} />;
+  const [failedSrc, setFailedSrc] = useState(null);
+  if (!src || src === failedSrc) return <div className="content-row-icon placeholder"><BoxIcon width={20} height={20} /></div>;
+  return <img className="content-row-icon" src={src} alt="" loading="lazy" referrerPolicy="no-referrer" draggable={false} onError={() => setFailedSrc(src)} />;
+}
+
+function ModDescription({ project }) {
+  const [hasOpened, setHasOpened] = useState(false);
+  const description = project?.description || project?.summary;
+  const html = useMemo(() => (hasOpened && description ? renderMarkdown(description) : ''), [hasOpened, description]);
+  if (!project) return null;
+  const { summary } = project;
+  return (
+    <>
+      {summary && <div className="content-row-filename" title={summary}>{summary}</div>}
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: 16, flexWrap: 'wrap' }}>
+        {description && <button className="btn-text" aria-expanded={hasOpened} onClick={() => setHasOpened((open) => !open)}>Описание</button>}
+        {project.githubUrl && <button className="btn-text" onClick={() => window.api.shell.openExternal(project.githubUrl)}>GitHub</button>}
+        {hasOpened && <div style={{ flexBasis: '100%' }}><RichContent html={html} compact toolbarBelow protect={[project.name, 'Horizon']} /></div>}
+      </div>
+    </>
+  );
 }
 
 const NATIVE_TEXT = {
   none: 'Нативные моды выключены: игра запускается обычной сборкой Horizon.',
   notBuilt: 'Нативные моды включены, но игра собрана без них. Соберите игру вместе с ними.',
-  outdated: 'Набор включённых модов изменился с последней сборки: нужна пересборка.',
+  outdated: 'Изменилась версия Horizon или набор включённых нативных модов. Нужна пересборка.',
+  partial: 'В последнюю сборку вошли не все включённые нативные моды.',
   upToDate: 'Актуально: Horizon играет с этими модами.',
 };
 
@@ -54,7 +85,12 @@ function NativeCard({ instance, reloadKey }) {
 
   const load = useCallback(async () => {
     const r = await window.api.horizonNative.status(instance.id);
-    if (r.ok) { setInfo(r); setBusy(r.building); setProfile((p) => (r.profiles[p] ? p : r.status.profile)); }
+    if (!r.ok) return;
+    setInfo(r);
+    setBusy(r.building);
+    setStep(r.step || '');
+    if (r.result) setResult(r.result);
+    setProfile((p) => (r.profiles[p] ? p : r.status.profile));
   }, [instance.id]);
   useEffect(() => { load(); }, [load, reloadKey]);
   useEffect(() => {
@@ -69,10 +105,14 @@ function NativeCard({ instance, reloadKey }) {
   async function start(allowMismatch) {
     // The consent about native code is asked by the main process (a native dialog), not here.
     setResult(null); setShowLog(false); setBusy(true); setStep('Подготовка…');
-    const r = await window.api.horizonNative.build(instance.id, profile, !!allowMismatch);
-    if (!r.ok) {
+    try {
+      const r = await window.api.horizonNative.build(instance.id, profile, !!allowMismatch);
+      if (r.ok) return;
       setBusy(false); setStep('');
       if (r.error !== 'Сборка отменена') setResult({ ok: false, error: r.error });
+    } catch (err) {
+      setBusy(false); setStep('');
+      setResult({ ok: false, error: err.message });
     }
   }
 
@@ -102,7 +142,7 @@ function NativeCard({ instance, reloadKey }) {
       </div>
       <div className="progress-label" style={{ marginBottom: 10 }}>{profiles[profile]?.hint}</div>
       <button className="btn btn-primary" disabled={!canBuild} onClick={() => start(false)}>
-        {busy ? 'Собираю…' : status.state === 'upToDate' ? 'Пересобрать' : 'Собрать'}
+        {busy ? 'Собираю…' : status.tag ? 'Пересобрать' : 'Собрать'}
       </button>
       {busy && <div className="progress-label" style={{ marginTop: 10 }}>{step || 'Идёт сборка…'} (можно закрыть вкладку, сборка продолжится)</div>}
       <div style={{ marginTop: 12 }}>
@@ -131,7 +171,7 @@ function NativeCard({ instance, reloadKey }) {
           </div>
         )}
       </div>
-      {result && result.ok && <div style={{ color: 'var(--success)', fontSize: 13, marginTop: 10 }}>Готово: нативные моды собраны в игру.</div>}
+      {result?.ok && !result.leftOut?.length && <div style={{ color: 'var(--success)', fontSize: 13, marginTop: 10 }}>Готово: нативные моды собраны.</div>}
       {result && !result.ok && /rate limit/i.test(`${result.error || ''} ${result.log || ''}`) && !info.githubToken && (
         <div className="error-text" style={{ marginTop: 10 }}>
           GitHub ограничил запросы с вашего адреса (60 в час). Добавьте свой токен GitHub ниже, и сборка пройдёт.
@@ -159,19 +199,23 @@ function Catalog({ instance, installed, onInstalled, onMessage }) {
   const [search, setSearch] = useState('');
   const [kind, setKind] = useState('all');
   const [busy, setBusy] = useState(null);
+  const [unavailable, setUnavailable] = useState(() => new Map());
 
   async function load(force) {
     setError(null);
     if (force) setProjects(null);
     const res = await window.api.horizonMods.catalog(instance.id, !!force);
-    if (res.ok) setProjects(res.projects); else setError(res.error);
+    if (res.ok) {
+      setProjects(res.projects);
+      if (force) setUnavailable(new Map());
+    } else setError(res.error);
   }
   useEffect(() => { load(false); }, [instance.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const shown = useMemo(() => {
     const q = search.trim().toLowerCase();
     return (projects || [])
-      .filter((p) => (kind === 'all' || p.kind === kind)
+      .filter((p) => p.kind !== 'native' && (kind === 'all' || p.kind === kind)
         && (!q || p.name.toLowerCase().includes(q) || p.summary.toLowerCase().includes(q) || p.authors.some((a) => a.toLowerCase().includes(q))))
       .sort((a, b) => (b.downloads || 0) - (a.downloads || 0) || a.name.localeCompare(b.name));
   }, [projects, search, kind]);
@@ -180,7 +224,14 @@ function Catalog({ instance, installed, onInstalled, onMessage }) {
     setBusy(p.id);
     const res = await window.api.horizonMods.installProject(instance.id, p.id);
     setBusy(null);
-    if (res.ok) { onMessage({ ok: true, text: res.message }); onInstalled(); } else onMessage({ ok: false, text: res.error });
+    if (res.ok) {
+      onMessage({ ok: true, text: res.message });
+      onInstalled();
+    } else if (res.unavailable) {
+      setUnavailable((previous) => new Map(previous).set(p.id, res.error));
+    } else {
+      onMessage({ ok: false, text: res.error });
+    }
   }
 
   return (
@@ -190,10 +241,10 @@ function Catalog({ instance, installed, onInstalled, onMessage }) {
           <SearchIcon width={18} height={18} />
           <input placeholder="Поиск в каталоге Horizon…" value={search} onChange={(e) => setSearch(e.target.value)} />
         </div>
-        <button className="btn" onClick={() => load(true)}><RefreshIcon width={16} height={16} /> Обновить</button>
+        <button className="btn" disabled={busy !== null || (projects === null && !error)} onClick={() => load(true)}><RefreshIcon width={16} height={16} /> Обновить</button>
       </div>
       <div className="pill-tabs" style={{ marginBottom: 12 }}>
-        {[['all', 'Всё'], ['mod', 'Моды'], ['native', 'Нативные'], ['shader', 'Шейдеры'], ['resourcepack', 'Ресурспаки']].map(([id, label]) => (
+        {[['all', 'Всё'], ['mod', 'Моды'], ['shader', 'Шейдеры'], ['resourcepack', 'Ресурспаки']].map(([id, label]) => (
           <button key={id} className={`pill-tab ${kind === id ? 'active' : ''}`} onClick={() => setKind(id)}>{label}</button>
         ))}
       </div>
@@ -203,7 +254,8 @@ function Catalog({ instance, installed, onInstalled, onMessage }) {
       {shown.length > 0 && (
         <div className="content-table">
           {shown.map((p) => {
-            const have = (p.kind === 'mod' || p.kind === 'native') && installed.has(`${p.kind}:${p.id}`);
+            const have = p.kind === 'mod' && installed.has(p.id);
+            const unavailableMessage = unavailable.get(p.id);
             return (
               <div className="content-row" key={`${p.kind}:${p.id}`} style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}>
                 <div className="content-row-project">
@@ -214,12 +266,14 @@ function Catalog({ instance, installed, onInstalled, onMessage }) {
                       {KIND_LABEL[p.kind]}{p.authors.length ? ` · ${p.authors.join(', ')}` : ''}{p.version ? ` · ${p.version}` : ''}
                       {p.downloads != null ? ` · ${p.downloads} загрузок` : ''}
                     </div>
-                    {p.summary && <div className="content-row-filename">{p.summary}</div>}
+                    <ModDescription project={p} />
+                    {unavailableMessage && <div className="error-text" role="status" style={{ marginTop: 8 }}>{unavailableMessage}</div>}
                   </div>
                 </div>
                 <div className="content-row-actions">
                   {have ? <span className="progress-label">Установлен</span> : (
-                    <button className="btn btn-primary" disabled={busy !== null || !p.compatible} onClick={() => install(p)}
+                    <button className="btn btn-primary" disabled={busy !== null || !p.compatible || !!unavailableMessage}
+                      style={unavailableMessage ? { filter: 'grayscale(1)' } : undefined} onClick={() => install(p)}
                       title={p.compatible ? undefined : `Нет версии для Minecraft ${instance.mcVersion}`}>
                       <DownloadIcon width={15} height={15} /> {busy === p.id ? 'Установка…' : 'Установить'}
                     </button>
@@ -241,6 +295,10 @@ export default function HorizonModsTab({ instance }) {
   const [busy, setBusy] = useState(new Set());
   const [dragging, setDragging] = useState(false);
   const [showCatalog, setShowCatalog] = useState(false);
+  const [showGithub, setShowGithub] = useState(false);
+  const [githubUrl, setGithubUrl] = useState('');
+  const [githubModId, setGithubModId] = useState('');
+  const [importingGithub, setImportingGithub] = useState(false);
   const [filter, setFilter] = useState('');
 
   async function load() {
@@ -249,23 +307,25 @@ export default function HorizonModsTab({ instance }) {
   }
   useEffect(() => { setItems(null); load(); }, [instance.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Pictures of what is installed come from the catalog (the files themselves carry none), looked up in the background.
-  const [pictures, setPictures] = useState([]);
+  const [metadata, setMetadata] = useState([]);
   useEffect(() => {
     let alive = true;
-    window.api.horizonMods.catalog(instance.id).then((res) => { if (alive && res.ok) setPictures(res.projects.filter((p) => p.icon)); }).catch(() => {});
+    window.api.horizonMods.catalog(instance.id).then((res) => { if (alive && res.ok) setMetadata(res.projects); }).catch(() => {});
     return () => { alive = false; };
   }, [instance.id]);
-  const iconFor = (item) => {
-    if (item.kind === 'mod' || item.kind === 'native') return pictures.find((p) => p.kind === item.kind && p.id === item.id)?.icon || null;
-    // shaders / resource packs: the file is named after the project ("abelha_skull-1.0.0.zip")
+  const projectFor = (item) => {
+    // New native .hmod files are read alongside content mods.
+    if (item.kind === 'mod' || item.kind === 'native') return metadata.find((p) => (p.kind === 'mod' || p.kind === 'native') && p.id === item.id);
     const file = item.file.toLowerCase();
-    return pictures.find((p) => p.kind === item.kind && file.startsWith(p.id.toLowerCase()))?.icon || null;
+    return metadata.find((p) => p.kind === item.kind && p.fileNames.includes(file))
+      || metadata.find((p) => p.kind === item.kind && (file.startsWith(`${p.id.toLowerCase()}-`) || file.startsWith(`${p.id.toLowerCase()}.`)));
   };
 
   const key = (i) => `${i.kind}:${i.file}`;
   const mark = (k, on) => setBusy((prev) => { const n = new Set(prev); if (on) n.add(k); else n.delete(k); return n; });
-  const installed = useMemo(() => new Set((items || []).filter((i) => i.kind === 'mod' || i.kind === 'native').map((i) => `${i.kind}:${i.id}`)), [items]);
+  const installed = useMemo(() => new Set((items || [])
+    .filter((i) => i.kind === 'mod' && !i.hasNativeCode)
+    .map((i) => i.id)), [items]);
 
   async function toggle(item) {
     mark(key(item), true);
@@ -293,11 +353,32 @@ export default function HorizonModsTab({ instance }) {
 
   async function pickFiles() { report(await window.api.horizonMods.pickFiles(instance.id)); }
 
+  async function importGithub(event) {
+    event.preventDefault();
+    setMessage(null);
+    setImportingGithub(true);
+    try {
+      const res = await window.api.horizonMods.installGithub(instance.id, githubUrl.trim(), githubModId.trim());
+      report(res);
+      if (res.ok && res.added.length && !res.errors.length) {
+        setGithubUrl('');
+        setGithubModId('');
+        setShowGithub(false);
+        setShowCatalog(false);
+      }
+    } catch (err) {
+      setMessage({ ok: false, text: err.message });
+    } finally {
+      setImportingGithub(false);
+    }
+  }
+
   async function handleDrop(e) {
     e.preventDefault();
     setDragging(false);
-    const filePaths = [...e.dataTransfer.files].map((f) => window.api.files.pathFor(f)).filter(Boolean);
-    if (filePaths.length) report(await window.api.horizonMods.installPaths(instance.id, filePaths));
+    // The File objects themselves go to the preload: it takes their paths on disk (the page never passes a path).
+    const dropped = [...e.dataTransfer.files];
+    if (dropped.length) report(await window.api.horizonMods.installDropped(instance.id, dropped));
   }
 
   const q = filter.trim().toLowerCase();
@@ -322,10 +403,28 @@ export default function HorizonModsTab({ instance }) {
           <input placeholder={`Фильтр установленных (${items ? items.length : 0})…`} value={filter} onChange={(e) => setFilter(e.target.value)} />
         </div>
         <button className="btn" onClick={pickFiles}><UploadIcon width={16} height={16} /> Добавить файлы</button>
+        <button className="btn" aria-expanded={showGithub} onClick={() => setShowGithub((open) => !open)} disabled={importingGithub}>Добавить с GitHub</button>
         <button className={`btn ${showCatalog ? '' : 'btn-primary'}`} onClick={() => setShowCatalog((v) => !v)}>
           <SearchIcon width={16} height={16} /> {showCatalog ? 'К установленным' : 'Найти моды'}
         </button>
       </div>
+
+      {showGithub && (
+        <form className="update-bar" style={{ display: 'block', marginBottom: 12 }} onSubmit={importGithub} aria-busy={importingGithub}>
+          <div className="content-toolbar">
+            <div className="search-bar">
+              <input aria-label="Ссылка на мод с GitHub" placeholder="https://github.com/автор/репозиторий" value={githubUrl} onChange={(e) => setGithubUrl(e.target.value)} maxLength={2048} disabled={importingGithub} required />
+            </div>
+            <button className="btn btn-primary" disabled={importingGithub || !githubUrl.trim()}>{importingGithub ? 'Проверяю мод…' : 'Проверить ссылку'}</button>
+          </div>
+          <details>
+            <summary>Выбрать один мод из репозитория</summary>
+            <div className="search-bar">
+              <input aria-label="ID мода" placeholder="ID мода" value={githubModId} onChange={(e) => setGithubModId(e.target.value)} maxLength={64} disabled={importingGithub} />
+            </div>
+          </details>
+        </form>
+      )}
 
       {message && (
         <div className={message.ok ? 'update-bar' : 'error-text'} style={{ marginBottom: 12, whiteSpace: 'pre-line' }}>
@@ -335,61 +434,69 @@ export default function HorizonModsTab({ instance }) {
       )}
       {error && <div className="error-text" style={{ marginBottom: 12 }}>{error}</div>}
 
+      {items?.some((i) => i.kind === 'native' || i.hasNativeCode) && (
+        <NativeCard key={instance.id} instance={instance} reloadKey={items} />
+      )}
       {showCatalog ? (
-        <Catalog instance={instance} installed={installed} onInstalled={load} onMessage={setMessage} />
+        <Catalog key={`${instance.id}:${instance.mcVersion}`} instance={instance} installed={installed} onInstalled={load} onMessage={setMessage} />
       ) : items === null ? (
         <div className="progress-label">Сканирование папки сборки…</div>
       ) : (
         <>
           {items.length === 0 && (
             <div className="empty-state">
-              <p>Модов Horizon пока нет. Найдите их в каталоге, добавьте файлом (.hmod, .hnmod, шейдер, ресурспак) или перетащите файл сюда.</p>
+              <p>Модов Horizon пока нет. Нативный мод можно добавить с GitHub, остальные — найти в каталоге или добавить файлом.</p>
               <p className="progress-label">Java-моды (Fabric, Forge, .jar) в Horizon не работают: игра написана на Rust.</p>
             </div>
           )}
-          {items.some((i) => i.kind === 'native') && <NativeCard instance={instance} reloadKey={items} />}
           {GROUPS.map(([kind, title]) => {
-            const rows = visible.filter((i) => i.kind === kind);
+            const rows = visible.filter((i) => (i.hasNativeCode ? 'native' : i.kind) === kind);
             if (!rows.length) return null;
             return (
               <div key={kind} style={{ marginBottom: 22 }}>
                 <label className="settings-block-label">{title} · {rows.length}</label>
+                {kind === 'native' && <NativeWarning />}
                 {kind === 'native' && (
                   <p className="settings-block-hint" style={{ marginTop: 4 }}>
                     Нативный мод работает только в игре, собранной вместе с ним: включите нужные и нажмите «Собрать» в карточке выше.
                   </p>
                 )}
                 <div className="content-table">
-                  {rows.map((item) => (
-                    <div className={`content-row hz-row ${item.enabled || kind === 'resourcepack' ? '' : 'disabled-row'}`} key={key(item)}>
-                      <div className="content-row-project">
-                        <ModIcon src={iconFor(item)} />
-                        <div className="content-row-title-wrap">
-                          <div className="content-row-title">{item.name}</div>
-                          <div className="content-row-sub">{KIND_LABEL[item.kind]}{kind === 'mod' || kind === 'native' ? ` · ${item.id}` : ''}</div>
+                  {rows.map((item) => {
+                    const project = projectFor(item);
+                    return (
+                      <div className={`content-row hz-row ${item.enabled || kind === 'resourcepack' ? '' : 'disabled-row'}`} key={key(item)}>
+                        <div className="content-row-project">
+                          <ModIcon src={project?.icon} />
+                          <div className="content-row-title-wrap">
+                            <div className="content-row-title">{item.name}</div>
+                            <div className="content-row-sub">{KIND_LABEL[kind]}{kind === 'mod' || kind === 'native' ? ` · ${item.id}` : ''}</div>
+                            <ModDescription project={project} />
+                            {item.github && <button className="btn-text" onClick={() => window.api.shell.openExternal(item.github.url)}>GitHub · {item.github.label}</button>}
+                          </div>
+                        </div>
+                        <div className="content-row-version">
+                          <div className="content-row-version-num">{item.version || '—'}</div>
+                          <div className="content-row-filename">{item.file}</div>
+                        </div>
+                        <div className="content-row-actions">
+                          {kind !== 'resourcepack' && (
+                            <input
+                              type="checkbox"
+                              className="switch"
+                              checked={item.enabled}
+                              disabled={busy.has(key(item))}
+                              onChange={() => toggle(item)}
+                              title={kind === 'shader' ? (item.enabled ? 'Снять выбор шейдера' : 'Выбрать этот шейдер') : (item.enabled ? 'Отключить' : 'Включить')}
+                            />
+                          )}
+                          <button className="icon-btn danger" title="Удалить" onClick={() => remove(item)} disabled={busy.has(key(item))}>
+                            <TrashIcon width={17} height={17} />
+                          </button>
                         </div>
                       </div>
-                      <div className="content-row-version">
-                        <div className="content-row-version-num">{item.version || '—'}</div>
-                        <div className="content-row-filename">{item.file}</div>
-                      </div>
-                      <div className="content-row-actions">
-                        {kind !== 'resourcepack' && (
-                          <input
-                            type="checkbox"
-                            className="switch"
-                            checked={item.enabled}
-                            disabled={busy.has(key(item))}
-                            onChange={() => toggle(item)}
-                            title={kind === 'shader' ? (item.enabled ? 'Снять выбор шейдера' : 'Выбрать этот шейдер') : (item.enabled ? 'Отключить' : 'Включить')}
-                          />
-                        )}
-                        <button className="icon-btn danger" title="Удалить" onClick={() => remove(item)} disabled={busy.has(key(item))}>
-                          <TrashIcon width={17} height={17} />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             );

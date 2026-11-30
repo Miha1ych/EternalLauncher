@@ -153,7 +153,9 @@ function resolveBlockParts(zip, cache, blockName, props) {
   const parts = [];
   for (const a of applies) {
     if (!a || !a.model) continue;
-    const model = resolveModel(zip, a.model, cache);
+    // 1.8-1.12 blockstates name models without a folder ("model": "stone" is models/block/stone.json).
+    const bare = typeof a.model === 'string' && !stripNs(a.model).includes('/');
+    const model = (bare && resolveModel(zip, `block/${stripNs(a.model)}`, cache)) || resolveModel(zip, a.model, cache);
     if (!model) continue;
     const part = partFromModel(model, a.x || 0, a.y || 0);
     if (part) parts.push(part);

@@ -2,6 +2,7 @@
 node_modules/
 dist/
 release/
+/src/assets/authors/supporters-local/
 
 # editor / OS
 .idea/
@@ -35,3 +36,12 @@ eternal-agent/logs/
 *private*
 id_rsa*
 id_ed25519*
+
+# Internal Markdown stays local.
+*.md
+!/README.md
+
+/src/assets/capes-local/
+/src/assets/eternal-cape.png
+/src/assets/caaat-cape.png
+/src/assets/rose-cape.png

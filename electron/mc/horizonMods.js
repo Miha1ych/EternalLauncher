@@ -9,11 +9,14 @@ const fs = require('fs');
 const path = require('path');
 const AdmZip = require('adm-zip');
 const paths = require('./paths');
-const { downloadChecked } = require('./horizon');
+const { downloadChecked } = require('./download');
 const { safeFileName } = require('./safe');
+const { mirrorIcons } = require('./horizonModIcons');
 
 const fsp = fs.promises;
-const INDEX_URL = 'https://horizon-rust.github.io/horizon-mods/index.json';
+const index = require('./horizonModIndex.json');
+
+const MIRROR_FILE_ROOT = 'https://horizonmc.info/files/';
 const MAX_FILE = 64 * 1024 * 1024;
 const FOLDERS = {
   mod: 'horizon-mods', native: 'horizon-native-mods', shader: 'shaderpacks', resourcepack: 'resourcepacks',
@@ -75,7 +78,7 @@ function parseToml(text) {
   for (const raw of String(text).split(/\r?\n/)) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
-    const sec = /^\[([A-Za-z0-9_.-]+)\]$/.exec(line);
+    const sec = /^\[([A-Za-z0-9_.-]+)\]\s*(?:#.*)?$/.exec(line);
     if (sec) { section = root[sec[1]] = root[sec[1]] && typeof root[sec[1]] === 'object' ? root[sec[1]] : {}; continue; }
     const kv = /^([A-Za-z0-9_-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\s*(?:#.*)?$/.exec(line);
     if (!kv) continue;
@@ -93,7 +96,12 @@ function contentManifest(text) {
   try { v = parseToml(text); } catch { return null; }
   const table = v.mod && typeof v.mod === 'object' ? v.mod : v;
   if (!validId(table.id)) return null;
-  return { id: table.id, name: typeof table.name === 'string' && table.name ? table.name : table.id, version: typeof table.version === 'string' ? table.version : '' };
+  return {
+    id: table.id,
+    name: typeof table.name === 'string' && table.name ? table.name : table.id,
+    version: typeof table.version === 'string' ? table.version : '',
+    hasNativeCode: !!(v.native && typeof v.native === 'object'),
+  };
 }
 
 function nativeManifest(text) {
@@ -130,21 +138,37 @@ function listDir(dir) {
   return names.filter((n) => !n.startsWith('.') && !n.endsWith('.txt') && !n.endsWith('.part')).sort();
 }
 
+function githubSource(dir, id) {
+  try {
+    const file = path.join(dir, `${id}.origin.json`);
+    if (fs.statSync(file).size > 4096) return null;
+    const { owner, repo, tag, commit } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (typeof owner !== 'string' || typeof repo !== 'string' || typeof commit !== 'string' || !/^[a-z0-9-]{1,39}$/i.test(owner)
+      || !/^[a-z0-9_.-]{1,100}$/i.test(repo) || ['.', '..'].includes(repo) || !/^[a-f0-9]{40}$/i.test(commit)) return null;
+    return { url: `https://github.com/${owner}/${repo}/tree/${commit}`, label: typeof tag === 'string' ? tag.slice(0, 100) : commit.slice(0, 7) };
+  } catch { return null; }
+}
+
 // -> [{ kind, id, name, version, file, enabled }]; `file` is the name inside the kind's folder
 function list(game) {
   const out = [];
   for (const file of listDir(path.join(game, FOLDERS.mod))) {
+    if (file.endsWith('.origin.json')) continue;
     const full = path.join(game, FOLDERS.mod, file);
     let text = null;
     try { text = fs.statSync(full).isDirectory() ? fs.readFileSync(path.join(full, 'horizon-mod.toml'), 'utf8') : zipText(full, 'horizon-mod.toml'); } catch { /* unreadable */ }
     const m = text && contentManifest(text);
-    if (m) out.push({ kind: 'mod', ...m, file, enabled: modEnabled(game, m.id) });
+    if (!m) continue;
+    const github = m.hasNativeCode && file === `${m.id}.hmod` ? githubSource(path.dirname(full), m.id) : null;
+    out.push({ kind: 'mod', ...m, file, enabled: modEnabled(game, m.id), ...(github && { github }) });
   }
   for (const file of listDir(path.join(game, FOLDERS.native))) {
     if (!file.endsWith('.hnmod')) continue;
     const text = zipText(path.join(game, FOLDERS.native, file), 'horizon-native.json');
     const m = text && nativeManifest(text);
-    if (m) out.push({ kind: 'native', id: m.id, name: m.id, version: m.version, file, enabled: modEnabled(game, m.id) });
+    if (!m) continue;
+    const github = file === `${m.id}.hnmod` ? githubSource(path.join(game, FOLDERS.native), m.id) : null;
+    out.push({ kind: 'native', id: m.id, name: m.id, version: m.version, file, enabled: modEnabled(game, m.id), ...(github && { github }) });
   }
   const picked = pickedShader(game);
   for (const file of listDir(path.join(game, FOLDERS.shader))) {
@@ -175,6 +199,7 @@ function remove(game, kind, file) {
   const { item, full } = find(game, kind, file);
   fs.rmSync(full, { recursive: true, force: true });
   if (kind === 'mod' || kind === 'native') {
+    if (item.github) fs.rmSync(path.join(path.dirname(full), `${item.id}.origin.json`), { force: true });
     const key = `mod.${item.id}:`;
     writeLines(modsTxt(game), readLines(modsTxt(game)).filter((l) => !l.startsWith(key)));
   } else if (kind === 'shader' && item.enabled) setShader(game, null);
@@ -198,79 +223,112 @@ function detect(file) {
 }
 
 // Copies a file into the right folder and turns it on. Returns a line to show.
-function installFile(game, src) {
+function installFile(game, src, { githubOrigin = null, installed = null } = {}) {
   const kind = detect(src);
   const size = fs.statSync(src).size;
   if (size > MAX_FILE * 8) throw new Error(`${path.basename(src)}: слишком большой файл`);
   let name = safeFileName(path.basename(src));
   let id = null;
-  if (kind === 'mod') id = (contentManifest(zipText(src, 'horizon-mod.toml') || '') || {}).id || null;
+  const manifest = kind === 'mod' ? contentManifest(zipText(src, 'horizon-mod.toml') || '') : null;
+  if (manifest) id = manifest.id;
   if (kind === 'native') id = (nativeManifest(zipText(src, 'horizon-native.json') || '') || {}).id || null;
   if ((kind === 'mod' || kind === 'native') && !id) throw new Error(`${name}: в манифесте мода нет допустимого id (a–z, 0–9, _)`);
+  const isNative = kind === 'native' || manifest?.hasNativeCode;
+  if (githubOrigin && (!isNative || id !== githubOrigin.id)) throw new Error(`${name}: пакет GitHub не соответствует манифесту нативного мода`);
+  if (githubOrigin && installed.has(id)) throw new Error(`${id} уже установлен в этой сборке`);
   // A mod's file is named after its id, as Horizon Launcher names it.
   if (id) name = `${id}.${kind === 'native' ? 'hnmod' : 'hmod'}`;
   const dir = path.join(game, FOLDERS[kind]);
   fs.mkdirSync(dir, { recursive: true });
   const dest = path.join(dir, name);
-  if (path.resolve(dest) !== path.resolve(src)) fs.copyFileSync(src, dest);
-  if (id) setModEnabled(game, id, true);
-  else if (kind === 'shader') setShader(game, name);
-  const note = kind === 'native' ? ' — нативному моду нужна сборка игры с ним (Horizon Launcher: Mods, Build)' : '';
-  return `Установлено: ${name} (${KIND_LABELS[kind]})${note}`;
+  const originFile = id && path.join(dir, `${id}.origin.json`);
+  if (githubOrigin) {
+    const realFolder = path.relative(fs.realpathSync(game), fs.realpathSync(dir));
+    if ((process.platform === 'win32' ? realFolder.toLowerCase() : realFolder) !== FOLDERS[kind]) throw new Error('Папка модов находится вне сборки');
+    fs.copyFileSync(src, dest, fs.constants.COPYFILE_EXCL);
+    let writtenOrigin = false;
+    try {
+      fs.writeFileSync(originFile, `${JSON.stringify(githubOrigin, null, 2)}\n`, { flag: 'wx' });
+      writtenOrigin = true;
+      setModEnabled(game, id, true);
+      installed.add(id);
+    } catch (err) {
+      if (writtenOrigin) fs.rmSync(originFile, { force: true });
+      fs.rmSync(dest, { force: true });
+      throw err;
+    }
+  } else {
+    if (path.resolve(dest) !== path.resolve(src)) {
+      fs.copyFileSync(src, dest);
+      if (originFile) fs.rmSync(originFile, { force: true });
+    }
+    if (id) setModEnabled(game, id, true);
+    else if (kind === 'shader') setShader(game, name);
+  }
+  const note = isNative ? ' — соберите игру с модом на вкладке «Моды»' : '';
+  return `Установлено: ${name} (${KIND_LABELS[isNative ? 'native' : kind]})${note}`;
 }
 
 // ---------- the registry ----------
-
-let indexCache = null;
-
-async function fetchIndex(force = false) {
-  if (indexCache && !force && Date.now() - indexCache.at < 10 * 60 * 1000) return indexCache.index;
-  const res = await fetch(INDEX_URL, { signal: AbortSignal.timeout(20000), headers: { 'User-Agent': 'EternalLauncher' } });
-  if (!res.ok) throw new Error(`Каталог модов Horizon ответил ${res.status}`);
-  const index = await res.json();
-  if (!index || index.schema > 1) throw new Error(`Каталог модов новее, чем понимает лаунчер (schema ${index && index.schema})`);
-  indexCache = { at: Date.now(), index };
-  return index;
-}
 
 const INSTALLABLE = ['mod', 'native-mod', 'shader', 'shaderpack', 'resourcepack'];
 const KIND_OF = {
   mod: 'mod', 'native-mod': 'native', shader: 'shader', shaderpack: 'shader', resourcepack: 'resourcepack',
 };
 
-// The registry's pictures live on its own site; anything else in an index is ignored, not loaded.
-// The registry adds a cache-busting "?v=<hex>" to its icon addresses (since November 2026): that one query is allowed, nothing else.
-const iconUrl = (u) => (typeof u === 'string' && /^https:\/\/horizon-rust\.github\.io\/horizon-mods\/icons\/[A-Za-z0-9_.-]+(\?v=[A-Za-z0-9]{1,40})?$/.test(u) ? u : null);
+// The registry source links to the mod itself, including its folder in a shared repository.
+function githubRepository(source) {
+  let url;
+  try { url = new URL(source); } catch { return null; }
+  if (url.protocol !== 'https:' || url.hostname !== 'github.com') return null;
+  const [owner, repo] = url.pathname.split('/').filter(Boolean);
+  if (url.username || url.password || url.port || !/^[A-Za-z0-9_-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(repo)) return null;
+  return url.href;
+}
 
 // What the UI shows: only what this launcher can install, and only plain fields.
-function catalog(index, gameVersion) {
+function catalog(index, gameVersion, icons = null) {
   return (index.projects || []).filter((p) => INSTALLABLE.includes(p.kind) && Array.isArray(p.versions) && p.versions.length).map((p) => {
     const v = p.versions.find((x) => !x.game || x.game === gameVersion) || null;
     return {
       id: String(p.id),
       kind: KIND_OF[p.kind],
       name: String(p.name || p.id),
-      summary: String(p.summary || '').slice(0, 300),
-      icon: iconUrl(p.icon),
+      summary: typeof p.summary === 'string' ? p.summary.trim().slice(0, 300) : '',
+      description: typeof p.description === 'string' ? p.description.trim().slice(0, 12_000) : '',
+      icon: icons?.get(p.id) || null,
       authors: (p.authors || []).map(String).slice(0, 5),
       downloads: Number.isFinite(p.downloads) ? p.downloads : null,
+      fileNames: p.versions.flatMap((item) => (typeof item.file?.name === 'string' ? [registryFileName(item.file.name).toLowerCase()] : [])),
       version: v ? String(v.version) : null,
       compatible: !!v,
+      githubUrl: githubRepository(p.source),
     };
   });
 }
 
-// The registry accepts files only from GitHub releases (docs/api/mod-index.md).
-function urlAllowed(url) {
-  let u;
-  try { u = new URL(url); } catch { return false; }
-  if (u.protocol !== 'https:' || u.hostname !== 'github.com') return false;
-  const parts = u.pathname.split('/').filter(Boolean);
-  return parts.length >= 5 && parts[2] === 'releases' && parts[3] === 'download';
+const registryFileName = (name) => String(name || 'mod').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 100);
+
+async function loadCatalog(gameVersion, force) {
+  return catalog(index, gameVersion, await mirrorIcons(force));
 }
 
-async function installProject(game, projectId, gameVersion) {
-  const index = await fetchIndex();
+async function downloadProjectFile(file, dest, id, version) {
+  const unavailable = () => Object.assign(new Error('Эта версия временно недоступна на зеркале Horizon'), {
+    code: 'HORIZON_MIRROR_UNAVAILABLE',
+  });
+  if (!validId(id) || !/^[A-Za-z0-9][A-Za-z0-9._+-]{0,99}$/.test(String(version))) throw unavailable();
+  const mirror = `${MIRROR_FILE_ROOT}${id}/${encodeURIComponent(version)}/`;
+  try {
+    // Some catalogue entries are links to the author's host instead of files on the mirror.
+    await downloadChecked(mirror, dest, file.sha256, { maxBytes: MAX_FILE, redirect: 'manual' });
+  } catch (err) {
+    if (err.status === 0 || (err.status >= 300 && err.status < 400) || err.status === 404 || err.status === 410) throw unavailable();
+    throw err;
+  }
+}
+
+async function installProject(game, projectId, gameVersion, beforeInstall) {
   const project = (index.projects || []).find((p) => String(p.id) === String(projectId));
   if (!project || !INSTALLABLE.includes(project.kind)) throw new Error('Такого проекта нет в каталоге');
   const version = (project.versions || []).find((v) => !v.game || v.game === gameVersion);
@@ -279,21 +337,22 @@ async function installProject(game, projectId, gameVersion) {
   const revoked = (index.revoked || []).find((r) => String(r.id) === String(project.id)
     && (!r.sha256 || String(r.sha256).toLowerCase() === String(file.sha256).toLowerCase()));
   if (revoked) throw new Error(`${project.name} отозван из каталога: ${revoked.reason || 'без причины'}`);
-  if (!urlAllowed(file.url)) throw new Error(`${project.name}: файл не с GitHub-релиза, не устанавливаю`);
   if (!Number.isFinite(file.size) || file.size > MAX_FILE) throw new Error(`${project.name}: файл больше 64 МБ`);
   if (!/^[0-9a-fA-F]{64}$/.test(String(file.sha256))) throw new Error(`${project.name}: в каталоге нет контрольной суммы`);
-  const safe = String(file.name || 'mod').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 100);
+  const safe = safeFileName(registryFileName(file.name));
   const tmpDir = paths.ensureDir(path.join(paths.horizonRoot(), 'downloads'));
-  const tmp = path.join(tmpDir, safe);
+  const staging = await fsp.mkdtemp(path.join(tmpDir, 'mod-'));
+  const tmp = path.join(staging, safe);
   try {
-    await downloadChecked(file.url, tmp, file.sha256);
+    await downloadProjectFile(file, tmp, project.id, version.version);
+    beforeInstall?.();
     return `${installFile(game, tmp)} · ${project.name} ${version.version}`;
   } finally {
-    await fsp.rm(tmp, { force: true });
+    await fsp.rm(staging, { recursive: true, force: true });
   }
 }
 
 module.exports = {
-  list, setEnabled, remove, installFile, fetchIndex, catalog, installProject, parseToml, contentManifest, nativeManifest, urlAllowed, detect,
-  FOLDERS,
+  list, setEnabled, remove, installFile, loadCatalog, installProject, parseToml, contentManifest, nativeManifest, detect,
+  FOLDERS, catalog,
 };

@@ -27,6 +27,7 @@ const translator = require('./mc/translate');
 const dependencies = require('./mc/dependencies');
 const importers = require('./mc/importers');
 const { InstallControl, isCancel: isCancelError } = require('./mc/installControl');
+const { openLocalPackZip } = require('./mc/localPackZip');
 const offlineSkin = require('./mc/offlineSkin');
 const heartsPack = require('./mc/heartsPack');
 const screenshots = require('./mc/screenshots');
@@ -47,6 +48,7 @@ const updater = require('./mc/updater');
 const license = require('./mc/license');
 const horizon = require('./mc/horizon');
 const horizonMods = require('./mc/horizonMods');
+const { withGithubMods } = require('./mc/horizonGithubMods');
 const horizonNative = require('./mc/horizonNative');
 const overlay = require('./mc/overlay');
 // The monitoring overlay (the panel over the game: mc/overlay.js, the agent's metrics) is switched off for now: the code stays as a work in
@@ -58,35 +60,37 @@ const freshMoves = require('./mc/freshMoves');
 const masterOptions = require('./mc/masterOptions');
 const sharedServers = require('./mc/sharedServers');
 const skinServer = require('./mc/skinServer');
+const hardmine = require('./mc/hardmine');
 const limits = require('./mc/limits');
 const mainAccount = require('./mc/mainAccount');
-const { safeJoin, assertVersionString, isSafeExternalUrl } = require('./mc/safe');
+const {
+  safeChild, safeRelPath, assertVersionString, isSafeExternalUrl, checkJavaExecutablePath, checkJavaArgs, createPathGrants,
+} = require('./mc/safe');
+const { createAccountRefresher } = require('./mc/accountRefresh');
 
-// Ready-made pixel-art icons for instances (electron/assets/instance-icons: 128x128 PNG made of 16x16 pixels, index.json lists them).
-// The window only ever names a preset by its id — the picture is read from this folder, never taken from the page.
-let presetCache = null;
-function iconPresets() {
-  if (presetCache) return presetCache;
-  const dir = path.join(__dirname, 'assets', 'instance-icons');
-  const list = [];
-  try {
-    const index = JSON.parse(fs.readFileSync(path.join(dir, 'index.json'), 'utf8'));
-    for (const item of Array.isArray(index) ? index : []) {
-      if (!item || !/^[a-z0-9_-]{1,24}$/.test(String(item.id))) continue;
-      try {
-        const buf = fs.readFileSync(path.join(dir, `${item.id}.png`));
-        list.push({ id: item.id, name: String(item.name || item.id).slice(0, 30), dataUrl: `data:image/png;base64,${buf.toString('base64')}` });
-      } catch { /* a missing file just isn't offered */ }
-    }
-  } catch { /* no presets */ }
-  presetCache = list;
-  return list;
-}
-const presetIcon = (id) => (iconPresets().find((p) => p.id === id) || {}).dataUrl || null;
-
-// Icons are stored inside launcher-config.json (rewritten on every change), so a big picture would make every save slow: whatever the
-// person picks is turned into a small square icon first (see mc/iconPrep.js).
+const { instanceIcons, folderIcons } = require('./mc/iconPresets');
 const { prepareIcon } = require('./mc/iconPrep');
+
+function createIconDraft(pickIcon) {
+  let pending = null;
+  return {
+    async pick() {
+      const result = await pickIcon();
+      if (!result.ok) return result;
+      pending = { token: randomUUID(), icon: result.icon };
+      return { ok: true, ...pending };
+    },
+    resolve(token) {
+      if (typeof token !== 'string' || token !== pending?.token) {
+        throw new Error('Выберите файл иконки ещё раз.');
+      }
+      return { icon: pending.icon };
+    },
+    consume(token) {
+      if (token === pending?.token) pending = null;
+    },
+  };
+}
 
 const runningProcesses = new Map(); // instanceId -> child process
 const launchStartTimes = new Map(); // instanceId -> timestamp
@@ -221,7 +225,9 @@ module.exports = function registerIpc(win) {
   // process exits, that numeric PID can get handed to an unrelated process
   // within seconds, which would make a plain kill-0 check lie and report
   // "still alive" forever. tasklist confirms an *actual* live process still
-  // holds that PID.
+  // holds that PID (it does not tell a reused pid apart: that is processStartMs).
+  // true / false, or null = unknown (tasklist did not start or failed): "unknown" must never be read as "the game ended".
+  // windowsHide: without it every call flashed a console window (the adopted-games check runs every few seconds).
   function isPidAlive(pid) {
     return new Promise((resolve) => {
       if (process.platform !== 'win32') {
@@ -233,12 +239,12 @@ module.exports = function registerIpc(win) {
         }
         return;
       }
-      const check = spawn('tasklist', ['/FI', `PID eq ${pid}`, '/NH']);
+      const check = spawn('tasklist', ['/FI', `PID eq ${pid}`, '/NH'], { windowsHide: true });
       let out = '';
       check.stdout.on('data', (b) => { out += b.toString(); });
-      check.on('error', () => resolve(false));
+      check.on('error', () => resolve(null));
       // whole-token match: pid 123 must not "find itself" in 1234 or in a memory figure
-      check.on('close', () => resolve(out.split(/\s+/).includes(String(pid))));
+      check.on('close', (code) => resolve(code === 0 ? out.split(/\s+/).includes(String(pid)) : null));
     });
   }
 
@@ -280,10 +286,21 @@ module.exports = function registerIpc(win) {
   function killProcessTree(pid) {
     return new Promise((resolve) => {
       if (process.platform !== 'win32') { resolve(); return; }
-      const kill = spawn('taskkill', ['/pid', String(pid), '/T', '/F']);
+      const kill = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true });
       kill.on('close', () => resolve());
       kill.on('error', () => resolve());
     });
+  }
+
+  // A game picked up after a launcher restart is known only by its pid, and Windows hands a freed pid to another process within seconds.
+  // Before such a pid is killed or kept as "running", its start time must still be the one written down at the launch. Our own child is
+  // different: its 'exit' event is the authority, it is never polled.
+  const START_TOLERANCE_MS = 30000; // the recorded time is taken right after spawn; PowerShell's StartTime differs by well under that
+  async function isOurAdoptedGame(id, child) {
+    const startedAt = launchStartTimes.get(id);
+    const startMs = await processStartMs(child.pid);
+    if (startMs == null) return null; // could not read: unknown
+    return Number.isFinite(startedAt) && Math.abs(startMs - startedAt) <= START_TOLERANCE_MS;
   }
 
   // Safety net: if the user closes the game window directly (instead of
@@ -401,17 +418,25 @@ module.exports = function registerIpc(win) {
   setInterval(touchAlive, 60 * 1000).unref();
   app.on('before-quit', touchAlive);
 
+  // Only games picked up after a restart (adopted) are polled: nothing else tells when they end. Our own children report through their
+  // 'exit' event (launch.launchProcess / horizon.launchProcess), which is authoritative. The start-time check (a PowerShell call) runs
+  // about once a minute, not on every tick.
+  let pollTick = 0;
   setInterval(async () => {
+    pollTick += 1;
     for (const [id, child] of runningProcesses) {
+      if (!child.adopted) continue;
       // eslint-disable-next-line no-await-in-loop
-      const alive = await isPidAlive(child.pid);
-      if (!alive) {
+      let alive = await isPidAlive(child.pid);
+      // eslint-disable-next-line no-await-in-loop
+      if (alive && pollTick % 15 === 0 && (await isOurAdoptedGame(id, child)) === false) alive = false; // the pid now belongs to a stranger
+      if (alive === false && runningProcesses.get(id) === child) {
         dropRunning(id);
         finishSession(id);
         send('launch:exit', { instanceId: id, code: null, signal: 'stale' });
       }
     }
-  }, 4000);
+  }, 4000).unref();
 
   // --- window controls ---
   ipcMain.handle('window:minimize', () => win.minimize());
@@ -489,12 +514,26 @@ module.exports = function registerIpc(win) {
     const saved = store.get('settings') || {};
     if (saved.offlineSkinServer === false && saved.eternalCosmetics === undefined) store.set('settings', { ...saved, eternalCosmetics: false });
   }
+  // The Java path and the JVM arguments decide what runs on this computer (java:check starts the file at once, a launch passes the
+  // arguments to the JVM), so they are checked here as well as at launch (safe.checkJavaExecutablePath / checkJavaArgs).
+  const buildRoots = () => {
+    const roots = [paths.customDir('instancesDir') || paths.defaultDirOf('instancesDir')];
+    for (const i of store.get('instances') || []) if (typeof i.externalGameDir === 'string' && path.isAbsolute(i.externalGameDir)) roots.push(i.externalGameDir);
+    return roots;
+  };
+  const javaPathProblem = (p) => (p == null || (typeof p === 'string' && !p.trim()) ? null : checkJavaExecutablePath(typeof p === 'string' ? p.trim() : p, { forbiddenRoots: buildRoots() }));
+  const javaArgsProblem = (a) => (a == null ? null : checkJavaArgs(a));
+
   ipcMain.handle('settings:get', () => ({ ...SETTINGS_DEFAULTS, ...store.get('settings') }));
   ipcMain.handle('settings:set', (e, partial) => {
     if (!partial || typeof partial !== 'object' || Array.isArray(partial)) return store.get('settings');
     // The data folders change only through dataFolders:* below (checked there), never straight from the page.
     const { instancesDir: _i, gameFilesDir: _g, ...allowed } = partial;
     partial = allowed;
+    // A refused Java path / arguments are silently left as they were. Settings.jsx does NOT show this: the field keeps the
+    // refused text (saved on every keystroke, so an error there would flash while typing - how to show it is the author's call).
+    if ('javaPath' in partial && javaPathProblem(partial.javaPath)) delete partial.javaPath;
+    if ('javaArgs' in partial && (typeof partial.javaArgs !== 'string' || partial.javaArgs.length > 2000 || javaArgsProblem(partial.javaArgs))) delete partial.javaArgs;
     store.set('settings', { ...store.get('settings'), ...partial });
     if ('discordPresence' in partial || 'discordClientId' in partial) refreshPresence();
     return store.get('settings');
@@ -548,11 +587,15 @@ module.exports = function registerIpc(win) {
     try { return sharedServers.applyTo(store, inst, { force: true }); } catch (err) { return { ok: false, error: err.message }; }
   });
 
+  // --- «Мой сервер» (hardmine:*): the HardMine DTM page, see mc/hardmine.js ---
+  hardmine.registerIpc(ipcMain, { send, getActiveAccount });
+
   // --- Settings -> «Папки» (dataFolders:*): where the builds and the game files live (the person copies old files by hand) ---
   const dataFolders = require('./mc/dataFolders');
   const folderKind = (k) => (k === 'instances' || k === 'game' ? k : null);
-  const gamesBusy = () => runningProcesses.size > 0 || launchingIds.size > 0;
-  const BUSY_MSG = 'Сначала закройте запущенную игру и дождитесь конца запуска: папки меняются только когда игры не идут.';
+  // Downloads, pack updates, repairs and native builds write into these folders too: a folder switched under them splits a build in two.
+  const gamesBusy = () => runningProcesses.size > 0 || launchingIds.size > 0 || installControls.size > 0 || nativeBuilds.size > 0 || repairing.size > 0 || presetInstalling.size > 0;
+  const BUSY_MSG = 'Сначала закройте запущенную игру и дождитесь конца запуска, загрузок и восстановления: папки меняются только когда ничего из этого не идёт.';
   ipcMain.handle('dataFolders:info', () => ({ ok: true, instances: dataFolders.info('instances'), game: dataFolders.info('game'), busy: gamesBusy() }));
   ipcMain.handle('dataFolders:choose', async (e, kind) => {
     const k = folderKind(kind);
@@ -646,7 +689,13 @@ module.exports = function registerIpc(win) {
   ipcMain.handle('appearance:clearSceneBackground', () => { clearSceneFiles(); return { ok: true }; });
 
   // --- java ---
-  ipcMain.handle('java:check', (e, customPath) => java.checkJava(customPath));
+  // checkJava RUNS the file: only a java(w)[.exe] outside the builds and off network shares (an empty path = the java on PATH).
+  ipcMain.handle('java:check', (e, customPath) => {
+    if (customPath != null && typeof customPath !== 'string') return { ok: false, error: 'Некорректный путь к Java' };
+    const problem = javaPathProblem(customPath);
+    if (problem) return { ok: false, error: problem };
+    return java.checkJava(customPath);
+  });
   // The Java picker in a build's settings: what is installed here, and which major Java this Minecraft version needs.
   ipcMain.handle('java:list', (e, mcVersion) => {
     try { return { ok: true, installed: java.listInstalled(), required: java.requiredMajor(typeof mcVersion === 'string' ? mcVersion : '') }; } catch (err) { return { ok: false, error: err.message }; }
@@ -661,6 +710,8 @@ module.exports = function registerIpc(win) {
     // javaw.exe has no console output to read the version from: its java.exe sits next to it
     if (/javaw(\.exe)?$/i.test(file)) { const alt = file.replace(/javaw(\.exe)?$/i, (m) => m.replace(/javaw/i, 'java')); if (fs.existsSync(alt)) file = alt; }
     if (!/(^|[\\/])java(\.exe)?$/i.test(file)) return { ok: false, error: 'Нужен файл java (java.exe) из папки bin установленной Java.' };
+    const problem = javaPathProblem(file); // the same rule the saved path is held to
+    if (problem) return { ok: false, error: problem };
     const check = java.checkJava(file);
     if (!check.ok) return { ok: false, error: `Не удалось запустить этот файл: ${check.error || 'нет ответа'}` };
     return { ok: true, path: file, version: check.version, major: java.majorOf(check.version) };
@@ -718,10 +769,9 @@ module.exports = function registerIpc(win) {
 
   // Returns the active account with a valid Minecraft token, silently
   // renewing it from the stored Microsoft refresh token when it has expired
-  // (or is about to). Concurrent callers share one refresh, since refresh
-  // tokens rotate and a second parallel use would invalidate the first.
+  // (or is about to). One renewal per account at a time, stored without touching the active account (see mc/accountRefresh.js).
   // Throws (err.needsRelogin) only when there's genuinely no way to renew.
-  let refreshInFlight = null;
+  const accountRefresher = createAccountRefresher({ store, refreshAccount: (a) => auth.refreshAccount(a) });
   async function getFreshActiveAccount() {
     const account = getActiveAccount();
     if (!account) return null;
@@ -729,12 +779,7 @@ module.exports = function registerIpc(win) {
     if (account.minecraftAccessTokenExpiresAt && account.minecraftAccessTokenExpiresAt > Date.now() + 5 * 60 * 1000) {
       return account;
     }
-    if (!refreshInFlight) {
-      refreshInFlight = auth.refreshAccount(account)
-        .then((renewed) => upsertAccount(renewed))
-        .finally(() => { refreshInFlight = null; });
-    }
-    return refreshInFlight;
+    return accountRefresher.refresh(account);
   }
 
   // Adds a freshly-logged-in account, or refreshes an already-added one
@@ -871,7 +916,23 @@ module.exports = function registerIpc(win) {
 
   // 'horizon' is a different game, not a mod loader: Minecraft Java rewritten in Rust (see mc/horizon.js).
   const LOADERS = ['vanilla', 'fabric', 'quilt', 'forge', 'neoforge', 'horizon'];
+  async function pickIcon() {
+    const result = await dialog.showOpenDialog(win, {
+      title: 'Выбрать иконку',
+      filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
+      properties: ['openFile'],
+    });
+    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
+    try { return { ok: true, icon: await prepareIcon(result.filePaths[0]) }; }
+    catch (err) { return { ok: false, error: err.message }; }
+  }
+
+  const instanceIconDraft = createIconDraft(pickIcon);
+  const folderIconDraft = createIconDraft(pickIcon);
+  ipcMain.handle('instances:pickDraftIcon', () => instanceIconDraft.pick());
+
   ipcMain.handle('instances:create', (e, data) => {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Некорректные настройки сборки.');
     const name = String(data?.name ?? '').trim().slice(0, 100);
     if (!name) throw new Error('Введите название сборки');
     const loader = data.loader || 'vanilla';
@@ -881,13 +942,22 @@ module.exports = function registerIpc(win) {
     const mcVersion = isHorizon ? horizon.DEFAULT_MC_VERSION : data.mcVersion;
     assertVersionString(mcVersion, 'версия Minecraft');
     if (!isHorizon && data.loaderVersion) assertVersionString(String(data.loaderVersion), 'версия загрузчика');
+    let appearance = { icon: null };
+    if (data.iconToken != null) {
+      appearance = instanceIconDraft.resolve(data.iconToken);
+    } else if (data.iconLayers != null) {
+      appearance = instanceIcons.resolveLayers(data.iconLayers);
+    } else if (typeof data.iconPreset === 'string') {
+      const preset = instanceIcons.find(data.iconPreset);
+      if (preset && preset.category !== 'worm') appearance = instanceIcons.resolve(preset.id);
+    }
     const instance = {
       id: randomUUID(),
       name,
       mcVersion,
       loader,
       loaderVersion: isHorizon ? null : (data.loaderVersion || null),
-      icon: typeof data.iconPreset === 'string' ? presetIcon(data.iconPreset) : null,
+      ...appearance,
       source: 'manual',
       createdAt: Date.now(),
       lastPlayed: null,
@@ -899,17 +969,26 @@ module.exports = function registerIpc(win) {
     const list = store.get('instances');
     list.unshift(instance);
     store.set('instances', list);
+    instanceIconDraft.consume(data.iconToken);
     return instance;
   });
 
-  ipcMain.handle('instances:iconPresets', () => iconPresets());
-  ipcMain.handle('instances:setIconPreset', (e, { id, presetId } = {}) => {
-    const icon = typeof presetId === 'string' ? presetIcon(presetId) : null;
-    if (!icon) return { ok: false, error: 'Такой иконки нет' };
+  ipcMain.handle('instances:iconPresets', () => instanceIcons.list());
+  ipcMain.handle('instances:setIconPreset', (e, data) => {
+    const { id, presetId, wormId = null } = data ?? {};
+    if (typeof id !== 'string' || typeof presetId !== 'string' || (wormId !== null && typeof wormId !== 'string')) {
+      return { ok: false, error: 'Выберите сборку и иконку из списка.' };
+    }
+    let appearance;
+    try { appearance = instanceIcons.resolve(presetId, wormId); }
+    catch (err) { return { ok: false, error: err.message }; }
     const list = store.get('instances');
     const instance = list.find((i) => i.id === id);
     if (!instance) return { ok: false, error: 'Instance not found' };
-    instance.icon = icon;
+
+    instance.icon = appearance.icon;
+    if (appearance.iconLayers) instance.iconLayers = appearance.iconLayers;
+    else delete instance.iconLayers;
     store.set('instances', list);
     return { ok: true, instance };
   });
@@ -931,9 +1010,9 @@ module.exports = function registerIpc(win) {
     if (!name) return { ok: false, error: 'Название не может быть пустым' };
 
     // Try to rename the on-disk folder to match the new name so it stays
-    // readable in Explorer too. Best-effort: skipped while running (the java
-    // process holds file handles open) or if the rename otherwise fails.
-    if (!runningProcesses.has(id)) {
+    // readable in Explorer too. Best-effort: skipped while anything uses the folder (a running game holds files open, an install or a
+    // repair keeps writing to the old path) or if the rename otherwise fails.
+    if (!busyReason(id)) {
       const oldDir = paths.instanceDir(id);
       const base = paths.slugifyInstanceName(name);
       const taken = new Set(list.filter((i) => i.id !== id && i.folderName).map((i) => i.folderName));
@@ -964,7 +1043,8 @@ module.exports = function registerIpc(win) {
   ipcMain.handle('instances:delete', async (e, id) => {
     const existing = store.get('instances').find((i) => i.id === id);
     if (!existing) return true;
-    if (runningProcesses.has(id)) throw new Error('Сборка сейчас запущена — сначала остановите игру');
+    const busy = busyReason(id);
+    if (busy) throw new Error(busy);
     const dir = paths.instanceDir(id); // resolve while the record still exists
     // The play time of a deleted build must stay in the statistics: keep its "card" (name, icon, total) next to the session history.
     const hadSessions = (store.get('playSessions') || []).some((s) => s.instanceId === id);
@@ -997,6 +1077,9 @@ module.exports = function registerIpc(win) {
   ipcMain.handle('instances:duplicate', async (e, id) => {
     const source = store.get('instances').find((i) => i.id === id);
     if (!source) return { ok: false, error: 'Instance not found' };
+    // A copy taken while a game, install or repair writes into the folder is a half-written build.
+    const busy = busyReason(id);
+    if (busy) return { ok: false, error: busy };
     const newId = randomUUID();
     const copy = {
       ...source, id: newId, folderName: null, name: `${source.name} (копия)`,
@@ -1033,17 +1116,20 @@ module.exports = function registerIpc(win) {
       filters: [{ name: 'ZIP-архив', extensions: ['zip'] }],
     });
     if (result.canceled || !result.filePath) return { ok: false, canceled: true };
+    // The *Promise variants of AdmZip: files are read and deflated asynchronously (Node's thread pool), so the window keeps answering
+    // while a multi-GB build is packed. The finished archive is still built in memory before it is written (AdmZip has no streaming
+    // writer) — a streaming zip writer would be the next step if that ever runs out of memory.
     try {
       const zip = new AdmZip();
       if (instance.externalGameDir) {
         // linked instance: the game folder lives elsewhere
-        zip.addLocalFolder(paths.instanceGameDir(id), '.minecraft');
-        zip.writeZip(result.filePath);
+        await zip.addLocalFolderPromise(paths.instanceGameDir(id), { zipPath: '.minecraft' });
+        await zip.writeZipPromise(result.filePath);
         return { ok: true, filePath: result.filePath };
       }
       // the launcher's own heart pictures are not part of a modpack that is handed on
-      zip.addLocalFolder(paths.instanceDir(id), '', (name) => !String(name).endsWith(heartsPack.PACK_FILE));
-      zip.writeZip(result.filePath);
+      await zip.addLocalFolderPromise(paths.instanceDir(id), { filter: (name) => !String(name).endsWith(heartsPack.PACK_FILE) });
+      await zip.writeZipPromise(result.filePath);
       return { ok: true, filePath: result.filePath };
     } catch (err) {
       return { ok: false, error: err.message };
@@ -1051,18 +1137,14 @@ module.exports = function registerIpc(win) {
   });
 
   ipcMain.handle('instances:setIcon', async (e, id) => {
-    const result = await dialog.showOpenDialog(win, {
-      title: 'Выбрать иконку',
-      filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
-      properties: ['openFile'],
-    });
-    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
-    let icon;
-    try { icon = await prepareIcon(result.filePaths[0]); } catch (err) { return { ok: false, error: err.message }; }
+    const result = await pickIcon();
+    if (!result.ok) return result;
+    const { icon } = result;
     const list = store.get('instances');
     const instance = list.find((i) => i.id === id);
     if (!instance) return { ok: false, error: 'Instance not found' };
     instance.icon = icon;
+    delete instance.iconLayers;
     store.set('instances', list);
     return { ok: true, instance };
   });
@@ -1085,34 +1167,52 @@ module.exports = function registerIpc(win) {
     return { ok: true, instance };
   });
 
-  // Merges two instances into a brand-new folder (dragging one onto the
-  // other) — atomic-ish: creates the folder, then files both under it.
-  ipcMain.handle('instances:mergeIntoFolder', (e, { aId, bId, name }) => {
-    const folders = store.get('folders') || [];
-    const trimmed = (name || '').trim() || 'Новая папка';
-    const folder = {
-      id: randomUUID(), name: trimmed, icon: null, createdAt: Date.now(),
+  // --- library folders (purely organizational — no on-disk folder of their own) ---
+  function makeFolder({ name, iconToken, iconLayers }) {
+    if (name != null && typeof name !== 'string') throw new Error('Введите название папки.');
+    let appearance = { icon: null };
+    if (iconToken != null) appearance = folderIconDraft.resolve(iconToken);
+    else if (iconLayers != null) appearance = folderIcons.resolveLayers(iconLayers);
+    return {
+      id: randomUUID(), name: name?.trim() || 'Новая папка', createdAt: Date.now(), ...appearance,
     };
-    folders.push(folder);
-    store.set('folders', folders);
-    const list = store.get('instances');
-    for (const inst of list) {
-      if (inst.id === aId || inst.id === bId) inst.folderId = folder.id;
+  }
+
+  ipcMain.handle('instances:mergeIntoFolder', (e, data) => {
+    const { aId, bId } = data ?? {};
+    if (typeof aId !== 'string' || typeof bId !== 'string' || aId === bId) {
+      return { ok: false, error: 'Выберите две сборки.' };
     }
-    store.set('instances', list);
-    return { ok: true, folder, instances: list.filter((i) => i.id === aId || i.id === bId) };
+    const instances = store.get('instances');
+    const merged = instances.filter((instance) => instance.id === aId || instance.id === bId);
+    if (merged.length !== 2 || merged.some((instance) => instance.folderId)) {
+      return { ok: false, error: 'Обе сборки должны быть вне папок.' };
+    }
+    let folder;
+    try { folder = makeFolder(data); }
+    catch (err) { return { ok: false, error: err.message }; }
+    for (const instance of merged) instance.folderId = folder.id;
+    const folders = store.get('folders') || [];
+    store.set({ folders: [...folders, folder], instances });
+    folderIconDraft.consume(data.iconToken);
+    return { ok: true, folder, instances: merged };
   });
 
-  // --- library folders (purely organizational — no on-disk folder of their own) ---
   ipcMain.handle('folders:list', () => store.get('folders') || []);
+  ipcMain.handle('folders:iconPresets', () => folderIcons.list());
+  ipcMain.handle('folders:pickDraftIcon', () => folderIconDraft.pick());
 
-  ipcMain.handle('folders:create', (e, { name }) => {
+  ipcMain.handle('folders:create', (e, data) => {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return { ok: false, error: 'Некорректные настройки папки.' };
+    }
+    let folder;
+    try { folder = makeFolder(data); }
+    catch (err) { return { ok: false, error: err.message }; }
     const folders = store.get('folders') || [];
-    const folder = {
-      id: randomUUID(), name: (name || '').trim() || 'Новая папка', icon: null, createdAt: Date.now(),
-    };
     folders.push(folder);
     store.set('folders', folders);
+    folderIconDraft.consume(data.iconToken);
     return { ok: true, folder };
   });
 
@@ -1126,21 +1226,32 @@ module.exports = function registerIpc(win) {
     return { ok: true, folder };
   });
 
-  ipcMain.handle('folders:setIcon', async (e, id) => {
-    const result = await dialog.showOpenDialog(win, {
-      title: 'Выбрать иконку',
-      filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
-      properties: ['openFile'],
-    });
-    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
-    let icon;
-    try { icon = await prepareIcon(result.filePaths[0]); } catch (err) { return { ok: false, error: err.message }; }
+  function saveFolderIcon(id, { icon, iconLayers }) {
     const folders = store.get('folders') || [];
     const folder = folders.find((f) => f.id === id);
-    if (!folder) return { ok: false, error: 'Folder not found' };
+    if (!folder) return { ok: false, error: 'Папка не найдена.' };
     folder.icon = icon;
+    if (iconLayers) folder.iconLayers = iconLayers;
+    else delete folder.iconLayers;
     store.set('folders', folders);
     return { ok: true, folder };
+  }
+
+  ipcMain.handle('folders:setIcon', async (e, id) => {
+    if (typeof id !== 'string' || !(store.get('folders') || []).some((folder) => folder.id === id)) {
+      return { ok: false, error: 'Папка не найдена.' };
+    }
+    const result = await pickIcon();
+    return result.ok ? saveFolderIcon(id, result) : result;
+  });
+
+  ipcMain.handle('folders:setIconPreset', (e, data) => {
+    const { id, iconLayers } = data ?? {};
+    if (typeof id !== 'string') return { ok: false, error: 'Папка не найдена.' };
+    let appearance;
+    try { appearance = folderIcons.resolveLayers(iconLayers); }
+    catch (err) { return { ok: false, error: err.message }; }
+    return saveFolderIcon(id, appearance);
   });
 
   ipcMain.handle('folders:delete', (e, id) => {
@@ -1228,6 +1339,10 @@ module.exports = function registerIpc(win) {
     const list = store.get('instances');
     const instance = list.find((i) => i.id === id);
     if (!instance) return { ok: false, error: 'Instance not found' };
+    // null/0 = "as in Settings"; otherwise whole megabytes from 256 MB up to the computer's memory (it becomes -Xms/-Xmx of the JVM).
+    const totalMb = Math.floor(os.totalmem() / (1024 * 1024));
+    const okMb = (v) => v == null || v === 0 || (Number.isInteger(v) && v >= 256 && v <= totalMb);
+    if (!okMb(minMemoryMb) || !okMb(maxMemoryMb)) return { ok: false, error: `Память указывается целым числом МБ от 256 до ${totalMb}` };
     instance.minMemoryMb = minMemoryMb || null;
     instance.maxMemoryMb = maxMemoryMb || null;
     store.set('instances', list);
@@ -1241,6 +1356,8 @@ module.exports = function registerIpc(win) {
     if (!instance) return { ok: false, error: 'Instance not found' };
     if ((javaPath != null && typeof javaPath !== 'string') || (javaArgs != null && typeof javaArgs !== 'string')) return { ok: false, error: 'Некорректное значение' };
     if (String(javaPath || '').length > 500 || String(javaArgs || '').length > 2000) return { ok: false, error: 'Слишком длинное значение' };
+    const problem = javaPathProblem(javaPath) || javaArgsProblem(javaArgs);
+    if (problem) return { ok: false, error: problem };
     instance.javaPath = (javaPath || '').trim() || null;
     instance.javaArgs = (javaArgs || '').trim() || null;
     store.set('instances', list);
@@ -1248,6 +1365,7 @@ module.exports = function registerIpc(win) {
   });
 
   ipcMain.handle('instances:updateInstall', (e, { id, mcVersion, loader, loaderVersion }) => {
+    if (presetInstalling.has(id)) return { ok: false, error: busyReason(id) };
     const list = store.get('instances');
     const instance = list.find((i) => i.id === id);
     if (!instance) return { ok: false, error: 'Instance not found' };
@@ -1287,17 +1405,26 @@ module.exports = function registerIpc(win) {
     const list = store.get('instances');
     const instance = list.find((i) => i.id === id);
     if (!instance) return { ok: false, error: 'Instance not found' };
-    if (runningProcesses.has(id)) return { ok: false, error: 'Сборка сейчас запущена' };
+    const busy = busyReason(id);
+    if (busy) return { ok: false, error: busy };
+    repairing.add(id);
     try {
       const settings = store.get('settings');
       const onProgress = (p) => send('instances:repairProgress', { instanceId: id, ...p });
-      if (instance.loader === 'horizon') await horizon.prepareInstance(store, onProgress, { canPrune: () => !horizonRunning() }, null, instance.horizonVersion || null);
-      else await launch.prepareInstance(instance, onProgress, (instance.javaPath || '').trim() || settings.javaPath);
+      if (instance.loader === 'horizon') await horizon.prepareInstance(store, onProgress, null, instance.horizonVersion || null);
+      else {
+        const customJava = (instance.javaPath || '').trim() || (settings.javaPath || '').trim();
+        const problem = javaPathProblem(customJava);
+        if (problem) throw new Error(problem);
+        await launch.prepareInstance(instance, onProgress, customJava);
+      }
       send('instances:repairProgress', { instanceId: id, stage: 'done' });
       return { ok: true };
     } catch (err) {
       send('instances:repairProgress', { instanceId: id, stage: 'error', error: err.message });
       return { ok: false, error: err.message };
+    } finally {
+      repairing.delete(id);
     }
   });
 
@@ -1308,9 +1435,17 @@ module.exports = function registerIpc(win) {
     return { instance, game: paths.instanceGameDir(instance.id) };
   };
   const horizonReply = (fn) => async (e, args) => {
-    try { return { ok: true, ...(await fn(args && typeof args === 'object' ? args : {})) }; } catch (err) { return { ok: false, error: err.message }; }
+    try {
+      return { ok: true, ...(await fn(args && typeof args === 'object' ? args : {})) };
+    } catch (err) {
+      if (err.code === 'HORIZON_MIRROR_UNAVAILABLE') return { ok: false, error: err.message, unavailable: true };
+      return { ok: false, error: err.message };
+    }
   };
   const HZ_KINDS = ['mod', 'native', 'shader', 'resourcepack'];
+  const assertHorizonModsWritable = (id) => {
+    if (nativeBuilds.has(id)) throw new Error('Дождитесь окончания сборки нативных модов');
+  };
   const hzTarget = ({ instanceId, kind, file }) => {
     if (!HZ_KINDS.includes(kind) || typeof file !== 'string') throw new Error('Некорректный запрос');
     return { ...horizonGame(instanceId), kind, file };
@@ -1329,49 +1464,153 @@ module.exports = function registerIpc(win) {
   };
   ipcMain.handle('horizonMods:list', horizonReply(({ instanceId }) => ({ items: horizonMods.list(horizonGame(instanceId).game) })));
   ipcMain.handle('horizonMods:setEnabled', horizonReply((a) => {
+    assertHorizonModsWritable(a.instanceId);
     const { game, kind, file } = hzTarget(a);
     horizonMods.setEnabled(game, kind, file, !!a.on);
     return {};
   }));
   ipcMain.handle('horizonMods:remove', horizonReply((a) => {
+    assertHorizonModsWritable(a.instanceId);
     const { game, kind, file } = hzTarget(a);
     horizonMods.remove(game, kind, file);
     return {};
   }));
   ipcMain.handle('horizonMods:pickFiles', horizonReply(async ({ instanceId }) => {
-    const { game } = horizonGame(instanceId);
+    horizonGame(instanceId);
     const res = await dialog.showOpenDialog(win, {
       title: 'Добавить мод, шейдер или ресурспак Horizon',
       properties: ['openFile', 'multiSelections'],
       filters: [{ name: 'Моды и паки Horizon', extensions: ['hmod', 'hnmod', 'hshader', 'zip'] }, { name: 'Все файлы', extensions: ['*'] }],
     });
     if (res.canceled) return { added: [], errors: [] };
-    return hzInstallMany(game, res.filePaths);
+    assertHorizonModsWritable(instanceId);
+    return hzInstallMany(horizonGame(instanceId).game, res.filePaths);
   }));
-  ipcMain.handle('horizonMods:installPaths', horizonReply(({ instanceId, filePaths }) => hzInstallMany(horizonGame(instanceId).game, filePaths)));
+  ipcMain.handle('horizonMods:installPaths', horizonReply(({ instanceId, filePaths }) => {
+    assertHorizonModsWritable(instanceId);
+    return hzInstallMany(horizonGame(instanceId).game, filePaths);
+  }));
+  const githubImports = new Set();
+  ipcMain.handle('horizonMods:installGithub', horizonReply(async ({ instanceId, url, modId }) => {
+    const { instance } = horizonGame(instanceId);
+    const reason = busyReason(instanceId);
+    if (reason) throw new Error(reason);
+    if (githubImports.has(instanceId)) throw new Error('Импорт с GitHub уже идёт');
+    githubImports.add(instanceId);
+    try {
+      return await withGithubMods(url, modId, async (mods) => {
+        const sources = [...new Set(mods.map((mod) => mod.source))];
+        const summary = mods.map(({ origin }) => `${origin.id} ${origin.version || ''}`.trim()).join('\n');
+        const options = {
+          type: 'warning', title: 'Нативные моды с GitHub', message: `Добавить в сборку «${instance.name}»?`,
+          detail: `${summary}\n\n${sources.join('\n')}\n\nНативные моды запускаются с вашими правами. Добавляйте только код, которому доверяете.`,
+          buttons: ['Добавить', 'Отмена', 'Открыть исходники'], defaultId: 1, cancelId: 1, noLink: true,
+        };
+        let response;
+        do {
+          ({ response } = await dialog.showMessageBox(win, options));
+          if (response === 2) for (const source of sources) await shell.openExternal(source);
+        } while (response === 2);
+        if (response !== 0) return { added: [], errors: [] };
+        const reason = busyReason(instanceId);
+        if (reason) throw new Error(reason);
+        const { game } = horizonGame(instanceId);
+        const installed = new Set(horizonMods.list(game).filter(({ kind }) => kind === 'mod' || kind === 'native').map(({ id }) => id));
+        const added = [];
+        const errors = [];
+        for (const { file, origin } of mods) {
+          try { added.push(horizonMods.installFile(game, file, { githubOrigin: origin, installed })); }
+          catch (err) { errors.push(err.message); }
+        }
+        return { added, errors };
+      });
+    } finally {
+      githubImports.delete(instanceId);
+    }
+  }));
   // --- native mods: building the game together with them, by Horizon Launcher's compiler (mc/horizonNative.js) ---
   ipcMain.handle('horizonNative:status', horizonReply(({ instanceId }) => {
     const { instance, game } = horizonGame(instanceId);
+    const status = horizonNative.status(instance, game);
+    const tool = status.sdk ? null : horizonNative.compiler();
+    const savedProfile = store.get('horizonNativeProfile');
     return {
-      status: horizonNative.status(instance, game, store.get('horizonNativeProfile')),
+      status: {
+        ...status,
+        profile: status.sdk ? 'optimized' : tool ? horizonNative.compilerProfile(tool, savedProfile) : savedProfile,
+        launcherFound: status.sdk || !!tool,
+      },
       building: nativeBuilds.has(instanceId),
+      step: nativeBuilds.get(instanceId)?.step || '',
+      result: lastNativeBuild?.instanceId === instanceId ? lastNativeBuild : null,
       githubToken: githubToken.isSet(),
-      profiles: horizonNative.PROFILES,
+      profiles: status.sdk ? { optimized: horizonNative.PROFILES.optimized } : tool?.profiles || {},
     };
   }));
   // The GitHub token for the compiler: the window can set or remove it and ask whether there is one, never read it.
   ipcMain.handle('horizonNative:setGithubToken', horizonReply(({ token }) => { githubToken.set(token); return { githubToken: true }; }));
   ipcMain.handle('horizonNative:clearGithubToken', horizonReply(() => { githubToken.clear(); return { githubToken: false }; }));
   ipcMain.handle('horizonNative:setProfile', horizonReply(({ profile }) => {
-    if (!horizonNative.PROFILES[profile]) throw new Error('Неизвестный профиль');
+    if (typeof profile !== 'string' || !Object.hasOwn(horizonNative.PROFILES, profile)) throw new Error('Неизвестный профиль');
     store.set('horizonNativeProfile', profile);
     return {};
   }));
-  ipcMain.handle('horizonNative:build', horizonReply(async ({ instanceId, profile, allowMismatch }) => {
-    const { instance, game } = horizonGame(instanceId);
+  async function compileHorizon({ instance, game }, profile, allowMismatch, onStep) {
+    const instanceId = instance.id;
     if (nativeBuilds.size) throw new Error('Сборка нативных модов уже идёт');
-    if (runningProcesses.has(instanceId) || launchingIds.has(instanceId)) throw new Error('Сначала закройте игру');
-    if (!horizonNative.PROFILES[profile]) throw new Error('Неизвестный профиль');
+    const controller = new AbortController();
+    let done;
+    const completion = new Promise((resolve) => { done = resolve; });
+    const progress = { step: 'Подготовка…', controller, completion };
+    nativeBuilds.set(instanceId, progress);
+    lastNativeBuild = null;
+    let result;
+    try {
+      const reportStep = (step) => {
+        progress.step = step;
+        send('horizonNative:progress', { instanceId, step });
+        onStep?.(step);
+      };
+      result = await horizonNative.build({
+        game, profile, pinTag: instance.horizonVersion, allowMismatch, signal: controller.signal,
+        onStep: reportStep,
+        prepareBase: async () => {
+          reportStep('Проверяю ресурсы игры для сборки модов…');
+          const prepared = await horizon.prepareCompilerBase(store, (update) => {
+            if (update.message) reportStep(update.message);
+            else if (update.stage === 'horizon-build' && update.total > 0) {
+              reportStep(`Загрузка Horizon: ${update.completed} / ${update.total} МБ`);
+            }
+          }, instance.horizonVersion || null);
+          controller.signal.throwIfAborted();
+          return prepared;
+        },
+      });
+      if (result.ok) {
+        const list = store.get('instances');
+        const cur = list.find((i) => i.id === instanceId);
+        if (cur) {
+          cur.horizonNative = { tag: result.tag, profile: result.profile, builtAt: Date.now() };
+          store.set('instances', list);
+          store.set('horizonNativeProfile', result.profile);
+        }
+      }
+    } catch (err) {
+      result = { ok: false, error: err.message };
+    } finally {
+      nativeBuilds.delete(instanceId);
+      done();
+    }
+    lastNativeBuild = { ...result, instanceId, log: result.ok ? '' : (result.log || horizonNative.logTail(40)) };
+    send('horizonNative:done', lastNativeBuild);
+    return result;
+  }
+  ipcMain.handle('horizonNative:build', horizonReply(async ({ instanceId, profile, allowMismatch }) => {
+    horizonGame(instanceId);
+    if (nativeBuilds.size) throw new Error('Сборка нативных модов уже идёт');
+    const currentReason = busyReason(instanceId);
+    if (currentReason) throw new Error(currentReason);
+    if (typeof profile !== 'string' || !Object.hasOwn(horizonNative.PROFILES, profile)) throw new Error('Неизвестный профиль');
     // The compiler is told to trust native code (it is compiled into the game and runs with the user's rights), so the consent
     // is asked here, by the main process — a page can't skip or fake it.
     const consent = await dialog.showMessageBox(win, {
@@ -1385,33 +1624,21 @@ module.exports = function registerIpc(win) {
       detail: 'Нативный мод — это код, который компилируется в саму игру и работает с вашими правами на компьютере. Собирайте только моды, которым доверяете.',
     });
     if (consent.response !== 0) throw new Error('Сборка отменена');
+    const reason = busyReason(instanceId);
+    if (reason) throw new Error(reason);
     if (nativeBuilds.size) throw new Error('Сборка нативных модов уже идёт');
-    nativeBuilds.set(instanceId, true);
-    store.set('horizonNativeProfile', profile);
-    // Runs on; the window hears about it through events.
-    horizonNative.build({
-      game, profile, allowMismatch: !!allowMismatch, onStep: (step) => send('horizonNative:progress', { instanceId, step }),
-    }).then((res) => {
-      if (res.ok) {
-        const list = store.get('instances');
-        const cur = list.find((i) => i.id === instance.id);
-        if (cur) { cur.horizonNative = { tag: res.tag, profile, builtAt: Date.now() }; store.set('instances', list); }
-      }
-      send('horizonNative:done', {
-        instanceId, ok: !!res.ok, error: res.error || null, mismatch: res.mismatch || null, noLauncher: !!res.noLauncher, log: res.ok ? '' : horizonNative.logTail(40),
-      });
-    }).catch((err) => send('horizonNative:done', { instanceId, ok: false, error: err.message }))
-      .finally(() => nativeBuilds.delete(instanceId));
+    void compileHorizon(horizonGame(instanceId), profile, allowMismatch === true);
     return {};
   }));
   ipcMain.handle('horizonMods:catalog', horizonReply(async ({ instanceId, force }) => {
     const { instance } = horizonGame(instanceId);
-    return { projects: horizonMods.catalog(await horizonMods.fetchIndex(!!force), instance.mcVersion) };
+    return { projects: await horizonMods.loadCatalog(instance.mcVersion, !!force) };
   }));
   ipcMain.handle('horizonMods:installProject', horizonReply(async ({ instanceId, projectId }) => {
     const { instance, game } = horizonGame(instanceId);
     if (typeof projectId !== 'string') throw new Error('Некорректный запрос');
-    return { message: await horizonMods.installProject(game, projectId, instance.mcVersion) };
+    assertHorizonModsWritable(instanceId);
+    return { message: await horizonMods.installProject(game, projectId, instance.mcVersion, () => assertHorizonModsWritable(instanceId)) };
   }));
 
   // Total on-disk size of an instance's game folder. Async walk (no main
@@ -1449,7 +1676,7 @@ module.exports = function registerIpc(win) {
 
   ipcMain.handle('instances:getSize', async (e, id) => {
     try {
-      const gameDir = paths.instanceGameDir(id);
+      const gameDir = paths.knownInstanceGameDir(id);
       let mods = 0;
       let modsDisabled = 0;
       try {
@@ -1467,11 +1694,14 @@ module.exports = function registerIpc(win) {
   ipcMain.handle('instances:openFolder', async (e, { id, subpath } = {}) => {
     let target;
     try {
-      target = subpath ? safeJoin(paths.instanceGameDir(id), subpath) : paths.instanceGameDir(id);
+      // Every segment checked (safeRelPath): mkdir of "x.exe." makes a folder literally named so, and openPath of it is ShellExecute of
+      // "x.exe." — which Windows trims to the x.exe a modpack brought along, and RUNS it.
+      target = subpath ? safeRelPath(paths.knownInstanceGameDir(id), subpath) : paths.knownInstanceGameDir(id);
+      fs.mkdirSync(target, { recursive: true });
+      if (!fs.statSync(target).isDirectory()) throw new Error('not a folder');
     } catch {
       return { ok: false, error: 'Недопустимый путь' };
     }
-    fs.mkdirSync(target, { recursive: true });
     if (!fs.existsSync(target)) {
       return { ok: false, error: `Папка не была создана на диске: ${target}` };
     }
@@ -1489,7 +1719,7 @@ module.exports = function registerIpc(win) {
   });
 
   ipcMain.handle('instances:listSaves', (e, id) => {
-    const savesDir = path.join(paths.instanceGameDir(id), 'saves');
+    const savesDir = path.join(paths.knownInstanceGameDir(id), 'saves');
     if (!fs.existsSync(savesDir)) return [];
     const pinnedMap = store.get('pinnedWorlds') || {};
     const instance = store.get('instances').find((i) => i.id === id);
@@ -1519,7 +1749,7 @@ module.exports = function registerIpc(win) {
   // shows instantly — walking big worlds can take a moment.
   ipcMain.handle('instances:getSaveSizes', async (e, id) => {
     try {
-      const savesDir = path.join(paths.instanceGameDir(id), 'saves');
+      const savesDir = path.join(paths.knownInstanceGameDir(id), 'saves');
       const entries = await fs.promises.readdir(savesDir, { withFileTypes: true }).catch(() => []);
       const sizes = {};
       await Promise.all(entries.filter((d) => d.isDirectory()).map(async (d) => {
@@ -1541,9 +1771,11 @@ module.exports = function registerIpc(win) {
   ipcMain.handle('worldmap:tile', (e, { id, world, dimension, rx, rz }) => worldmap.getTile(id, world, dimension, rx, rz));
 
   ipcMain.handle('instances:deleteSave', async (e, { id, name }) => {
-    // `name` is one folder inside saves/ — never a path ("..\..\" would delete the launcher's own data).
-    if (!name || /[\\/]/.test(name) || name === '.' || name === '..') throw new Error('Некорректное имя мира');
-    await fs.promises.rm(safeJoin(path.join(paths.instanceGameDir(id), 'saves'), name), { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    // `name` is one folder inside saves/ — never a path ("..\..\" would delete the launcher's own data) and never saves/ itself
+    // (name = ['.'], an array, passed the string checks, safeJoin String()-ed it to "." and every world was wiped): safeChild.
+    let target;
+    try { target = safeChild(path.join(paths.knownInstanceGameDir(id), 'saves'), name); } catch { throw new Error('Некорректное имя мира'); }
+    await fs.promises.rm(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
     const pinnedMap = store.get('pinnedWorlds') || {};
     delete pinnedMap[`${id}|${name}`];
     store.set('pinnedWorlds', pinnedMap);
@@ -1561,7 +1793,7 @@ module.exports = function registerIpc(win) {
 
   ipcMain.handle('instances:listLogFiles', (e, id) => {
     try {
-      const gameDir = paths.instanceGameDir(id);
+      const gameDir = paths.knownInstanceGameDir(id);
       const results = [];
       const collect = (dir, prefix) => {
         if (!fs.existsSync(dir)) return;
@@ -1582,7 +1814,7 @@ module.exports = function registerIpc(win) {
 
   ipcMain.handle('instances:readLogFile', (e, { id, name }) => {
     try {
-      const target = safeJoin(paths.instanceGameDir(id), name);
+      const target = safeRelPath(paths.knownInstanceGameDir(id), name);
       if (!/\.log(\.gz)?$/i.test(target)) throw new Error('Invalid path');
       let buf = fs.readFileSync(target);
       if (/\.gz$/i.test(name)) buf = zlib.gunzipSync(buf, { maxOutputLength: 256 * 1024 * 1024 });
@@ -1609,28 +1841,32 @@ module.exports = function registerIpc(win) {
     store.set('serverConnections', map);
   }
 
-  const nativeBuilds = new Map(); // instanceId -> true while a native build runs
-
-  // Old Horizon builds are deleted when a newer one is installed — never while a Horizon game is running from one.
-  const horizonRunning = () => {
-    const list = store.get('instances');
-    return [...runningProcesses.keys()].some((rid) => list.find((i) => i.id === rid)?.loader === 'horizon');
-  };
+  const nativeBuilds = new Map(); // instanceId -> latest progress while a native build runs
+  let lastNativeBuild = null;
 
   const launchInstance = async (e, id, quickPlay, forceRestart) => {
     const list = store.get('instances');
     const instance = list.find((i) => i.id === id);
     if (!instance) return { ok: false, error: 'Instance not found' };
+    // The game must not start from a folder that a repair or a pack update is rewriting.
+    if (repairing.has(id) || packUpdating.has(id) || presetInstalling.has(id)) return { ok: false, error: busyReason(id) };
     if (runningProcesses.has(id)) {
       // Guard against a stale tracking entry — if the tracked process is
       // actually already gone (e.g. the game window was closed directly and
       // its 'exit' event never reached us for some reason), self-heal
       // instead of permanently blocking the user from launching again.
-      const stalePid = runningProcesses.get(id).pid;
-      // eslint-disable-next-line no-await-in-loop
-      const alive = await isPidAlive(stalePid);
-      if (alive && !forceRestart) return { ok: false, error: 'Already running' };
-      if (alive && forceRestart) await killProcessTree(stalePid);
+      const tracked = runningProcesses.get(id);
+      const stalePid = tracked.pid;
+      // null = could not tell: counts as running (a second copy must not start next to a live game)
+      let alive = await isPidAlive(stalePid);
+      // Our own child has not sent 'exit' yet, so the pid is still ours; a picked-up one must prove it by its start time.
+      const ours = tracked.adopted && alive !== false ? await isOurAdoptedGame(id, tracked) : true;
+      if (ours === false) alive = false; // a stranger has the pid now
+      if (alive !== false && !forceRestart) return { ok: false, error: 'Already running' };
+      if (alive !== false && forceRestart) {
+        if (ours !== true) return { ok: false, error: 'Не удалось проверить, что это наша игра: закройте её вручную.' };
+        await killProcessTree(stalePid);
+      }
       dropRunning(id);
       finishSession(id);
       send('launch:exit', { instanceId: id, code: null, signal: 'stale' });
@@ -1680,6 +1916,11 @@ module.exports = function registerIpc(win) {
     }
     const isHorizon = instance.loader === 'horizon'; // plays through Horizon's own programs, no Java for the game
     const customJava = isHorizon ? '' : ((instance.javaPath || '').trim() || (settings.javaPath || '').trim());
+    // Values saved before these checks existed (or written into launcher-config.json by hand) are held to the same rules here.
+    if (!isHorizon) {
+      const problem = javaPathProblem(customJava) || javaArgsProblem(settings.javaArgs || '') || javaArgsProblem(instance.javaArgs || '');
+      if (problem) return failEarly(`${problem}\nИсправьте путь к Java или JVM-аргументы в настройках.`);
+    }
     if (customJava) {
       const javaStatus = java.checkJava(customJava);
       if (!javaStatus.ok) {
@@ -1697,14 +1938,37 @@ module.exports = function registerIpc(win) {
       let nativeBuild = null;
       if (isHorizon) {
         if (nativeBuilds.has(id)) throw new Error('Идёт сборка нативных модов — дождитесь её окончания');
-        const ns = horizonNative.status(instance, paths.instanceGameDir(instance.id), store.get('horizonNativeProfile'));
-        if (ns.state === 'upToDate') nativeBuild = { tag: ns.tag, dir: ns.dir };
+        const game = paths.instanceGameDir(id);
+        const ns = horizonNative.status(instance, game);
+        if (ns.state === 'upToDate') nativeBuild = { tag: ns.tag, dir: ns.dir, base: ns.base, baseDir: ns.baseDir };
         else if (ns.state !== 'none') {
-          send('launch:log', { instanceId: id, line: `[Eternal Launcher] Нативные моды включены, но игра собрана без них${ns.state === 'outdated' ? ' (набор модов изменился)' : ''} — запускаю обычную сборку. Соберите моды на вкладке «Моды».\n` });
+          const message = ns.state === 'outdated' ? 'Изменилась версия Horizon или набор нативных модов. Нужна пересборка.'
+            : ns.state === 'partial' ? `В сборку Horizon не вошли моды: ${ns.leftOut.join(', ')}.`
+              : 'Для включённых нативных модов нужна сборка Horizon.';
+          const { response } = await dialog.showMessageBox(win, {
+            type: 'warning', title: 'Нативные моды Horizon', message,
+            detail: 'Нативные моды работают с вашими правами на компьютере. Собирайте только моды, которым доверяете.',
+            buttons: ['Собрать и запустить', 'Запустить без нативных модов', 'Отмена'],
+            defaultId: 2, cancelId: 2, noLink: true,
+          });
+          if (response === 2) return { ok: false, cancelled: true };
+          if (response === 0) {
+            onProgress({ stage: 'horizon-native' });
+            const res = await compileHorizon({ instance, game }, store.get('horizonNativeProfile'), false,
+              (line) => onProgress({ stage: 'horizon-native', line }));
+            if (!res.ok) throw new Error(res.mismatch || res.error);
+            const built = horizonNative.status({ ...instance, horizonNative: { tag: res.tag } }, game);
+            if (built.state !== 'upToDate') throw new Error(built.leftOut.length
+              ? `В сборку не вошли нативные моды: ${built.leftOut.join(', ')}. Подробности на вкладке «Моды».`
+              : 'Набор нативных модов изменился во время сборки. Повторите сборку.');
+            nativeBuild = { tag: built.tag, dir: built.dir, base: built.base, baseDir: built.baseDir };
+          } else {
+            send('launch:log', { instanceId: id, line: '[Eternal Launcher] Запускаю Horizon без нативных модов.\n' });
+          }
         }
       }
       const prepared = isHorizon
-        ? await horizon.prepareInstance(store, onProgress, { canPrune: () => !horizonRunning() }, nativeBuild, instance.horizonVersion || null)
+        ? await horizon.prepareInstance(store, onProgress, nativeBuild, instance.horizonVersion || null)
         : await launch.prepareInstance(instance, onProgress, customJava);
       if (!store.get('instances').some((i) => i.id === id)) {
         send('launch:progress', { instanceId: id, stage: 'error', error: 'Сборка была удалена во время подготовки' });
@@ -1943,7 +2207,16 @@ module.exports = function registerIpc(win) {
       maxMemoryMb: instance?.maxMemoryMb || settings.maxMemoryMb,
     };
   });
-  app.on('before-quit', () => { monitor.stopAll(); overlay.releaseAll(); });
+  app.on('before-quit', (event) => {
+    monitor.stopAll();
+    overlay.releaseAll();
+    const active = nativeBuilds.values().next().value;
+    if (!active) return;
+    event.preventDefault();
+    if (active.controller.signal.aborted) return;
+    active.controller.abort();
+    void active.completion.then(() => app.quit());
+  });
 
   ipcMain.handle('instances:getLastCrash', (e, id) => lastCrash.get(id) || null);
   ipcMain.handle('instances:clearCrash', (e, id) => { lastCrash.delete(id); return true; });
@@ -2054,14 +2327,18 @@ module.exports = function registerIpc(win) {
     try { fs.writeFileSync(res.filePath, buf); return { ok: true, filePath: res.filePath }; } catch (err) { return { ok: false, error: err.message }; }
   });
 
-  ipcMain.handle('instances:stop', (e, id) => {
+  ipcMain.handle('instances:stop', async (e, id) => {
     const child = runningProcesses.get(id);
     if (child) {
       // Plain child.kill() only signals the immediate java.exe — on Windows
       // that can leave the actual game process (spawned as a sub-process)
       // running, so the window never closes and the launcher never sees an
       // 'exit' event. taskkill /T kills the whole process tree.
-      if (process.platform === 'win32' && child.pid) {
+      // A picked-up game is killed only while its pid still has the recorded start time (otherwise it is a stranger with a reused pid).
+      if (child.adopted) {
+        if (await isOurAdoptedGame(id, child)) await killProcessTree(child.pid);
+        if (runningProcesses.get(id) !== child) return true; // a second Stop, or the poll, already finished it while we checked
+      } else if (process.platform === 'win32' && child.pid) {
         killProcessTree(child.pid);
       } else {
         child.kill();
@@ -2093,7 +2370,7 @@ module.exports = function registerIpc(win) {
           // from the game's output file (it gets the shutdown lines when the game exits), at the latest from the last time we saw it running.
           // Not credited when the process may still be there and only its start time could not be read.
           // eslint-disable-next-line no-await-in-loop
-          const stillThere = startMs == null && await isPidAlive(rec.pid);
+          const stillThere = startMs == null && (await isPidAlive(rec.pid)) !== false; // unknown counts as "maybe still there"
           if (!stillThere) {
             let endMs = Number(rec.lastAlive) || 0;
             try { endMs = Math.max(endMs, fs.statSync(gameProc.logPathFor(id)).mtimeMs); } catch { /* no output file */ }
@@ -2107,13 +2384,14 @@ module.exports = function registerIpc(win) {
         launchStartTimes.set(id, rec.startedAt);
         const logFile = gameProc.logPathFor(id);
         const { text, size } = gameProc.readTail(logFile);
-        logBuffers.set(id, text ? [text] : []);
-        logSizes.set(id, text ? text.length : 0);
-        adoptedTails.set(id, gameProc.tailFile(logFile, (t) => {
+        const tail = gameProc.tailFile(logFile, (t) => {
           recordServerConnection(id, t);
           pushLog(id, t);
           send('launch:log', { instanceId: id, line: stripAnsi(t) });
-        }, size));
+        }, size, text);
+        logBuffers.set(id, tail.initial ? [tail.initial] : []);
+        logSizes.set(id, tail.initial.length);
+        adoptedTails.set(id, tail);
         monitor.start(id, rec.pid, (sample) => send('monitor:sample', { instanceId: id, sample }));
         send('launch:progress', { instanceId: id, stage: 'running' });
       } catch { dropRunning(id); }
@@ -2132,6 +2410,22 @@ module.exports = function registerIpc(win) {
 
   // --- background modpack installs: pause / resume / cancel ---
   const installControls = new Map(); // installId -> InstallControl
+  const packUpdating = new Set(); // instanceIds whose pack update (runPackUpdate) is running
+  const repairing = new Set(); // instanceIds being repaired (instances:repair)
+  const presetInstalling = new Set();
+
+  // Anything that writes into a build's folder or runs from it. Deleting, renaming, copying, repairing or updating a build while one of
+  // these is going would leave a half-written or half-deleted folder (each handler used to check only for a running game).
+  function busyReason(id) {
+    if (runningProcesses.has(id)) return 'Сборка сейчас запущена — сначала остановите игру';
+    if (launchingIds.has(id)) return 'Сборка сейчас запускается — дождитесь конца запуска';
+    if (repairing.has(id)) return 'Идёт восстановление сборки — дождитесь его окончания';
+    if (packUpdating.has(id)) return 'Идёт обновление сборки — дождитесь его окончания';
+    if (presetInstalling.has(id)) return 'Идёт применение пресета — дождитесь его окончания';
+    if (nativeBuilds.has(id)) return 'Идёт сборка нативных модов — дождитесь её окончания';
+    return null;
+  }
+  require('./modPresetsIpc')({ busyReason, installing: presetInstalling });
   ipcMain.handle('installs:control', (e, { installId, action }) => {
     const c = installControls.get(installId);
     if (!c) return { ok: false };
@@ -2162,8 +2456,11 @@ module.exports = function registerIpc(win) {
   // Same queue/control machinery as a fresh install, but merges a `patch`
   // into the existing instance record instead of adding a new one.
   async function runPackUpdate(installId, instanceId, run) {
+    const busy = busyReason(instanceId);
+    if (busy) return { ok: false, error: busy };
     const control = new InstallControl();
     if (installId) installControls.set(installId, control);
+    packUpdating.add(instanceId);
     try {
       const { patch } = await run(control);
       const list = store.get('instances');
@@ -2176,6 +2473,7 @@ module.exports = function registerIpc(win) {
       return { ok: false, error: err.message };
     } finally {
       installControls.delete(installId);
+      packUpdating.delete(instanceId);
     }
   }
 
@@ -2189,11 +2487,11 @@ module.exports = function registerIpc(win) {
     }
     try {
       if (instance.source === 'modrinth') {
-        const latest = await modrinth.checkPackUpdate(instance.projectId, instance.versionId);
+        const latest = await modrinth.checkPackUpdate(instance.projectId, instance.versionId, { mcVersion: instance.mcVersion });
         return { ok: true, hasUpdate: !!latest, latest: latest && { versionId: latest.id, name: latest.name || latest.version_number } };
       }
       const apiKey = store.get('settings').curseforgeApiKey;
-      const latest = await curseforge.checkPackUpdate(apiKey, instance.projectId, instance.versionId);
+      const latest = await curseforge.checkPackUpdate(apiKey, instance.projectId, instance.versionId, { mcVersion: instance.mcVersion });
       return { ok: true, hasUpdate: !!latest, latest: latest && { versionId: String(latest.id), name: latest.displayName || latest.fileName } };
     } catch (err) {
       return { ok: false, error: err.message };
@@ -2210,7 +2508,7 @@ module.exports = function registerIpc(win) {
       if (instance.source === 'modrinth') {
         const [project, latest] = await Promise.all([
           modrinth.getProject(instance.projectId),
-          modrinth.checkPackUpdate(instance.projectId, instance.versionId),
+          modrinth.checkPackUpdate(instance.projectId, instance.versionId, { mcVersion: instance.mcVersion }),
         ]);
         if (!latest) throw new Error('Уже установлена последняя версия');
         return modrinth.updatePack({
@@ -2220,7 +2518,7 @@ module.exports = function registerIpc(win) {
       const apiKey = store.get('settings').curseforgeApiKey;
       const [mod, latest] = await Promise.all([
         curseforge.getMod(apiKey, instance.projectId),
-        curseforge.checkPackUpdate(apiKey, instance.projectId, instance.versionId),
+        curseforge.checkPackUpdate(apiKey, instance.projectId, instance.versionId, { mcVersion: instance.mcVersion }),
       ]);
       if (!latest) throw new Error('Уже установлена последняя версия');
       return curseforge.updatePack({
@@ -2379,7 +2677,7 @@ module.exports = function registerIpc(win) {
         title: mod ? mod.title : (file.displayName || file.fileName),
         icon: mod ? mod.icon_url : null,
         author: mod ? mod.author : null,
-      });
+      }, kind);
       let deps = null;
       const instance = store.get('instances').find((i) => i.id === instanceId);
       if (kind === 'mod' && instance) {
@@ -2424,6 +2722,10 @@ module.exports = function registerIpc(win) {
     onProgress: (p) => send('technic:installProgress', { projectId: project.project_id, installId, ...p }),
   })));
 
+  // Step 2 opens only a file the person picked in step 1 (packGrants): a path made up by the page would read any file on the disk, or
+  // \\host\share\x and hand the Windows login (NTLM) to that host.
+  const packGrants = createPathGrants(16);
+
   // Step 1: just the file picker. The import itself (step 2) is a background
   // install with a progress card, pause and cancel — like a Modrinth download.
   ipcMain.handle('instances:pickPack', async () => {
@@ -2433,30 +2735,34 @@ module.exports = function registerIpc(win) {
       properties: ['openFile'],
     });
     if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
-    const filePath = result.filePaths[0];
+    const filePath = packGrants.issue(result.filePaths[0]);
     return { ok: true, filePath, title: path.basename(filePath, path.extname(filePath)) };
   });
 
-  ipcMain.handle('instances:importPackFile', (e, { filePath, installId }) => runModpackInstall(installId, async (control) => {
+  const importPackFile = (filePath, installId) => runModpackInstall(installId, async (control) => {
     let zip;
     try {
-      // Async read: `new AdmZip(path)` reads the whole archive synchronously.
-      zip = new AdmZip(await fs.promises.readFile(filePath));
+      zip = await openLocalPackZip(filePath, control);
     } catch (err) {
+      if (isCancelError(err)) throw err;
       throw new Error(`Не удалось открыть файл: ${err.message}`);
     }
-    const isMrpack = !!zip.getEntry('modrinth.index.json');
-    const isCurseZip = !isMrpack && !!zip.getEntry('manifest.json');
-    if (!isMrpack && !isCurseZip) {
+    try {
+      const onProgress = (p) => send('instances:importProgress', { installId, ...p });
+      if (zip.getEntry('modrinth.index.json')) return await modrinth.importLocalMrpack(filePath, onProgress, control, zip);
+      if (zip.getEntry('manifest.json')) {
+        const apiKey = store.get('settings').curseforgeApiKey;
+        return await curseforge.installModpackFromLocalZip({ apiKey, filePath, onProgress, control, zip });
+      }
       throw new Error('Формат файла не распознан. Поддерживаются .mrpack (Modrinth) и .zip-сборки CurseForge (с manifest.json).');
+    } finally {
+      zip.close();
     }
-    const onProgress = (p) => send('instances:importProgress', { installId, ...p });
-    if (isMrpack) return modrinth.importLocalMrpack(filePath, onProgress, control, zip);
-    const apiKey = store.get('settings').curseforgeApiKey;
-    return curseforge.installModpackFromLocalZip({
-      apiKey, filePath, onProgress, control, zip,
-    });
-  }));
+  });
+  ipcMain.handle('instances:importPackFile', (e, { filePath, installId } = {}) => {
+    if (!packGrants.take(filePath)) return { ok: false, error: 'Выберите файл сборки заново.' };
+    return importPackFile(filePath, installId);
+  });
 
   // --- instance content (mods / shaderpacks) ---
   ipcMain.handle('content:list', async (e, instanceId) => {

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Before every `git push`: nothing sensitive leaves this computer (scripts/prepush-scan.js; what to do when it stops - docs/howto/git.md).
+# git passes the pushed refs on stdin; they go on to the scan as they are.
+# Installed by `npm ci` / `npm install` ("prepare": git config core.hooksPath .githooks).
+root=$(git rev-parse --show-toplevel) || exit 1
+if command -v node >/dev/null 2>&1; then
+  exec node "$root/scripts/prepush-scan.js"
+fi
+# A GUI git client on Windows may start hooks without Node in PATH: try where its installer puts it.
+if [ -n "$PROGRAMFILES" ] && [ -x "$PROGRAMFILES/nodejs/node.exe" ]; then
+  exec "$PROGRAMFILES/nodejs/node.exe" "$root/scripts/prepush-scan.js"
+fi
+echo "pre-push: Node.js не найден, проверка перед пушем не выполнена. Пуш остановлен (см. docs/howto/git.md)." >&2
+exit 1

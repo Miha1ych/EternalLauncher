@@ -1,0 +1,11 @@
+# Allowed findings of scripts/prepush-scan.js (the pre-push check, docs/howto/git.md).
+# One line: <path glob> | <rule id or *> | <reason>. The reason is required: whoever reads this later must see why it is safe.
+# Prefer `prepush-allow: <reason>` on the line itself for a single line; this file is for whole files and for history.
+
+# Assets of the window and the built Java agent are large on purpose and are ours.
+src/assets/** | large-file | assets of the window (videos, pictures, sounds), ours and meant to be published
+build/agent/*.jar | large-file | the built cosmetics agent the installer takes
+
+# The local test environment (scripts/local-test*): a throwaway site on 127.0.0.1 with made-up credentials, never used anywhere else.
+scripts/local-test-seed.js | password-literal | made-up password of the throwaway local test account (127.0.0.1 only)
+scripts/local-test.ps1 | password-literal | made-up JWT secret and admin password of the throwaway local test site (127.0.0.1 only)

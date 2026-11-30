@@ -4,7 +4,7 @@ const AdmZip = require('adm-zip');
 const paths = require('./paths');
 const { downloadFile, downloadAll } = require('./download');
 const { rulesAllow, currentOsName, currentArch } = require('./rules');
-const { assertVersionString, safeJoin } = require('./safe');
+const { assertVersionString, safeJoin, safeFileName } = require('./safe');
 
 const MANIFEST_URL = 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json';
 
@@ -71,7 +71,8 @@ function nativeClassifierFor(lib) {
   if (!lib.natives) return null;
   const key = lib.natives[currentOsName()];
   if (!key) return null;
-  return key.replace('${arch}', process.arch === 'x64' ? '64' : '32');
+  // '32' only for a 32-bit system: arm64 is a 64-bit one (the old x64-or-32 test sent arm64 to the 32-bit natives)
+  return key.replace('${arch}', process.arch === 'ia32' ? '32' : '64');
 }
 
 // Modern version jsons (1.19+) don't use the old lib.natives/classifiers
@@ -144,8 +145,15 @@ function resolveLibraries(libraries) {
     // Regular classpath artifact
     const relPath = libraryRelPath(lib);
     let url = null;
-    let sha1 = null;
-    let size = null;
+    // Without a hash a library was accepted by its mere presence, so an empty or cut-off jar stayed for good. Profiles without
+    // downloads.artifact still often carry one: Fabric/Quilt put sha1 and size on the library itself, legacy Forge a "checksums" list
+    // (any one of them is valid).
+    let sha1 = /^[0-9a-f]{40}$/i.test(String(lib.sha1 || '')) ? lib.sha1 : null;
+    if (!sha1 && Array.isArray(lib.checksums)) {
+      const sums = lib.checksums.filter((c) => /^[0-9a-f]{40}$/i.test(String(c || '')));
+      if (sums.length) sha1 = sums;
+    }
+    let size = Number(lib.size) > 0 ? Number(lib.size) : null;
     if (lib.downloads && lib.downloads.artifact) {
       url = lib.downloads.artifact.url;
       sha1 = lib.downloads.artifact.sha1;
@@ -240,6 +248,72 @@ async function downloadClient(versionJson, onProgress) {
   return dest;
 }
 
+// Mojang's log4j config for the version (logging.client of the VANILLA json; a Forge/Fabric profile does not repeat it, launch.js keeps the
+// vanilla json apart). For 1.7-1.16.5 it is the Log4Shell fix: the config switches off the JNDI lookup in chat messages, and without it the
+// game runs open to code sent by any server or player. -> { url, sha1, size, path, argument } or null. Kept in <assets>/log_configs/<id>
+// like the official launcher does.
+function loggingConfigOf(versionJson) {
+  const client = versionJson && versionJson.logging && versionJson.logging.client;
+  const file = client && client.file;
+  if (!file || typeof file.id !== 'string' || typeof client.argument !== 'string' || !client.argument.includes('${path}')) return null;
+  let configPath;
+  try {
+    if (safeFileName(file.id) !== file.id) return null;
+    configPath = safeJoin(path.join(paths.assetsDir(), 'log_configs'), file.id);
+  } catch { return null; } // an id that is not a plain file name: not used
+  return {
+    url: file.url, sha1: file.sha1, size: file.size, path: configPath, argument: client.argument.split('${path}').join(configPath),
+  };
+}
+
+async function downloadLoggingConfig(versionJson) {
+  const cfg = loggingConfigOf(versionJson);
+  if (!cfg) return null;
+  await downloadFile(cfg.url, cfg.path, { expectedSha1: cfg.sha1, expectedSize: cfg.size });
+  return cfg.path;
+}
+
+// Indexes of 1.6-1.7.2 ("legacy", virtual: true) and older ("pre-1.6", map_to_resources: true): the game reads assets by their real
+// names from a folder, not from objects/<hash>. That folder is rebuilt from the object store: <assets>/virtual/<index id> for a
+// virtual index, <game dir>/resources for map_to_resources. Without it those versions start with no sounds and no language files.
+// Copies only what is missing or of another size. -> the folder that ${game_assets} must point at.
+async function reconstructAssets(indexJson, objectsDir, targetDir) {
+  const tasks = [];
+  for (const [name, obj] of Object.entries((indexJson && indexJson.objects) || {})) {
+    if (!obj || !/^[0-9a-f]{40}$/i.test(String(obj.hash || ''))) continue;
+    let dest;
+    try { dest = safeJoin(targetDir, name); } catch { continue; } // a name must not climb out of the folder
+    tasks.push({ src: path.join(objectsDir, obj.hash.slice(0, 2), obj.hash), dest, size: obj.size });
+  }
+  let next = 0;
+  async function worker() {
+    for (;;) {
+      const t = tasks[next];
+      next += 1;
+      if (!t) return;
+      try {
+        if ((await fs.promises.stat(t.dest)).size === t.size) continue;
+      } catch { /* not there yet */ }
+      await fs.promises.mkdir(path.dirname(t.dest), { recursive: true });
+      try { await fs.promises.copyFile(t.src, t.dest); } catch { /* object not downloaded: the game goes without that one file */ }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(8, Math.max(1, tasks.length)) }, worker));
+  return targetDir;
+}
+
+// For a version whose asset index is virtual / map_to_resources: rebuilds the named copy and returns its folder; otherwise null.
+async function prepareLegacyAssets(assetIndexId, gameDir) {
+  if (!assetIndexId) return null;
+  let indexJson;
+  try {
+    indexJson = JSON.parse(await fs.promises.readFile(path.join(paths.assetIndexesDir(), `${safeFileName(assetIndexId)}.json`), 'utf8'));
+  } catch { return null; }
+  if (indexJson.map_to_resources) return reconstructAssets(indexJson, paths.assetObjectsDir(), path.join(gameDir, 'resources'));
+  if (indexJson.virtual) return reconstructAssets(indexJson, paths.assetObjectsDir(), safeJoin(paths.assetsDir(), 'virtual', safeFileName(assetIndexId)));
+  return null;
+}
+
 async function downloadAssets(versionJson, onProgress) {
   const assetIndexMeta = versionJson.assetIndex;
   if (!assetIndexMeta) return null;
@@ -276,4 +350,8 @@ module.exports = {
   downloadClient,
   downloadAssets,
   libraryRelPath,
+  loggingConfigOf,
+  downloadLoggingConfig,
+  reconstructAssets,
+  prepareLegacyAssets,
 };

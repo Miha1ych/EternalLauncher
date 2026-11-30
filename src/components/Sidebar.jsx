@@ -1,14 +1,15 @@
 import { useRef, useState } from 'react';
 import {
-  HomeIcon, SearchIcon, LibraryIcon, SettingsIcon, UserIcon, ShirtIcon, CameraIcon, LayersIcon, BarChartIcon,
+  HomeIcon, SearchIcon, LibraryIcon, SettingsIcon, ShirtIcon, CameraIcon, LayersIcon, BarChartIcon,
 } from './Icons.jsx';
 import AccountFace from './AccountFace.jsx';
 import PremiumButton from './PremiumButton.jsx';
+import NewsButton from './NewsButton.jsx';
 import AccountSwitcher from './AccountSwitcher.jsx';
 import { useOrder } from '../utils/useOrder.js';
 
 export default function Sidebar({
-  page, onNavigate, account, onAccountChange, showBuilderTools, showStats, showSearch = true,
+  page, onNavigate, onOpenNews, newsUnread, account, onAccountChange, showBuilderTools, showStats, showSearch = true,
 }) {
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const avatarRef = useRef(null);
@@ -59,7 +60,8 @@ export default function Sidebar({
 
       <div className="sidebar-spacer" />
 
-      <PremiumButton variant="side" />
+      <NewsButton variant="side" onOpen={onOpenNews} unread={newsUnread} />
+      <PremiumButton variant="side" selected={page === 'premium'} onNavigate={onNavigate} />
       <button className={`sidebar-icon ${page === 'settings' ? 'active' : ''}`} onClick={() => onNavigate('settings')} title="Настройки">
         <SettingsIcon />
       </button>

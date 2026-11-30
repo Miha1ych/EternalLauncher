@@ -74,5 +74,27 @@
   {
     "id": "anvil",
     "name": "Наковальня"
-  }
+  },
+  { "id": "bg-red", "name": "Красный", "category": "background" },
+  { "id": "bg-orange", "name": "Оранжевый", "category": "background" },
+  { "id": "bg-amber", "name": "Янтарный", "category": "background" },
+  { "id": "bg-green", "name": "Зелёный", "category": "background" },
+  { "id": "bg-teal", "name": "Бирюзовый", "category": "background" },
+  { "id": "bg-blue", "name": "Синий", "category": "background" },
+  { "id": "bg-indigo", "name": "Индиго", "category": "background" },
+  { "id": "bg-purple", "name": "Фиолетовый", "category": "background" },
+  { "id": "bg-pink", "name": "Розовый", "category": "background" },
+  { "id": "bg-graphite", "name": "Графитовый", "category": "background" },
+  { "id": "worm-tech", "name": "Техник", "category": "worm" },
+  { "id": "worm-magic", "name": "Маг", "category": "worm" },
+  { "id": "worm-survival", "name": "Выживальщик", "category": "worm" },
+  { "id": "worm-space", "name": "Космонавт", "category": "worm" },
+  { "id": "worm-adventure", "name": "Искатель приключений", "category": "worm" },
+  { "id": "worm-farm", "name": "Фермер", "category": "worm" },
+  { "id": "worm-horror", "name": "Хоррор", "category": "worm" },
+  { "id": "worm-sea", "name": "Морской червяк", "category": "worm" },
+  { "id": "worm-pirate", "name": "Пират", "category": "worm" },
+  { "id": "worm-miner", "name": "Шахтёр", "category": "worm" },
+  { "id": "worm-rpg", "name": "Герой RPG", "category": "worm" },
+  { "id": "worm-skyblock", "name": "Скайблок", "category": "worm" }
 ]

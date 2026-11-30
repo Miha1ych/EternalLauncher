@@ -105,6 +105,15 @@ function bitsPerEntryFor(paletteSize) {
   return Math.max(2, Math.ceil(Math.log2(Math.max(paletteSize, 2))));
 }
 
+// Absolute minimum corner of a Litematica region. Size may be negative on an axis: the region then runs
+// from Position backwards, so its lowest corner is Position + Size + 1 (not Position), and the packed blocks
+// are indexed from that corner.
+function regionOrigin(region) {
+  const pos = region.Position || { x: 0, y: 0, z: 0 };
+  const axis = (p, size) => Number(p) + (Number(size) < 0 ? Number(size) + 1 : 0);
+  return { x: axis(pos.x, region.Size.x), y: axis(pos.y, region.Size.y), z: axis(pos.z, region.Size.z) };
+}
+
 function decodeRegion(region) {
   const sizeX = Math.abs(Number(region.Size.x));
   const sizeY = Math.abs(Number(region.Size.y));
@@ -193,10 +202,7 @@ async function getVoxels(instanceId, filename) {
   const parsed = regionNames.map((name) => {
     const region = regions[name];
     const decoded = decodeRegion(region);
-    const pos = region.Position || { x: 0, y: 0, z: 0 };
-    const ox = Number(pos.x);
-    const oy = Number(pos.y);
-    const oz = Number(pos.z);
+    const { x: ox, y: oy, z: oz } = regionOrigin(region);
     for (const b of decoded.blocks) {
       minX = Math.min(minX, b.x + ox);
       minY = Math.min(minY, b.y + oy);
@@ -376,11 +382,13 @@ function copyTo(instanceId, filename, targetInstanceId) {
   const src = schematicPath(instanceId, filename);
   const destDir = schematicsDir(targetInstanceId);
   fs.mkdirSync(destDir, { recursive: true });
-  let destName = filename;
+  // filename comes from the window: only its bare name may reach the target folder.
+  const cleanName = safeFileName(filename);
+  const ext = path.extname(cleanName);
+  const base = cleanName.slice(0, cleanName.length - ext.length); // slice(0, -0) would be '' for a name without extension
+  let destName = cleanName;
   let n = 2;
   while (fs.existsSync(path.join(destDir, destName))) {
-    const ext = path.extname(filename);
-    const base = filename.slice(0, -ext.length);
     destName = `${base} (${n++})${ext}`;
   }
   fs.copyFileSync(src, path.join(destDir, destName));
@@ -389,4 +397,5 @@ function copyTo(instanceId, filename, targetInstanceId) {
 
 module.exports = {
   listAll, getVoxels, getMaterials, getPreviewImage, deleteSchematic, copyTo, schematicsDir, schematicPath, findInstance,
+  _test: { regionOrigin, decodeRegion },
 };

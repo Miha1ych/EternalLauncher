@@ -22,6 +22,7 @@ const DIM_BY_NAME = {
 };
 
 const MAX_WORKERS = 2;
+const JOB_TIMEOUT_MS = 30_000; // a healthy 512x512 region renders in about a second
 let running = 0;
 const queue = [];
 const inflight = new Map();
@@ -119,9 +120,15 @@ function runJob(job) {
   return new Promise((resolve) => {
     const worker = new Worker(path.join(__dirname, 'worker.js'), { workerData: job });
     let settled = false;
+    // A worker that never answers (crafted region, endless loop) must not hold one of MAX_WORKERS slots forever.
+    const timer = setTimeout(() => {
+      done({ ok: false, error: 'Превышено время отрисовки' });
+      worker.terminate();
+    }, JOB_TIMEOUT_MS);
     const done = (res) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       resolve(res);
     };
     worker.once('message', (msg) => { done(msg); worker.terminate(); });

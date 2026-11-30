@@ -36,33 +36,59 @@ function siteUrl() {
 }
 
 // --- device id: stable per Windows install, not secret ---
-let deviceIdCache = null;
-function deviceId() {
-  if (deviceIdCache) return deviceIdCache;
-  let seed = '';
-  if (process.platform === 'win32') {
-    try {
-      const r = spawnSync('reg', ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid'], { encoding: 'utf8', timeout: 4000, windowsHide: true });
-      seed = (/MachineGuid\s+REG_SZ\s+(\S+)/i.exec(r.stdout || '') || [])[1] || '';
-    } catch { /* fall back below */ }
-  }
-  if (!seed) {
-    // No machine id available: a random one kept in the config (copying the config copies it, but the stored login is DPAPI-bound anyway).
-    seed = store.get('deviceSeed');
-    if (!seed) { seed = crypto.randomBytes(16).toString('hex'); store.set('deviceSeed', seed); }
-    seed += os.hostname();
-  }
-  deviceIdCache = crypto.createHash('sha256').update(`eternal-launcher-device\n${seed}`).digest('hex').slice(0, 32);
-  return deviceIdCache;
+// The license is bound to this id, and every new id takes one of the account's device slots on the site. So a failed read is never
+// silently replaced by another id: a timeout (reg.exe slow at boot, antivirus scan) is "not known yet" (null, tried again a bit later),
+// and only a stable failure (no reg.exe, no MachineGuid value) switches to the fallback id kept in the config.
+// Reading stays synchronous (spawnSync on the main thread, at most once per DEVICE_RETRY_MS while it fails): isValid() is synchronous for
+// ipc.js and main.js, and the result is cached after the first success, so it costs one short reg.exe call per launcher start.
+const DEVICE_RETRY_MS = 15 * 1000;
+
+// -> { guid } | { transient: true } | { missing: true }
+function readMachineGuid() {
+  if (process.platform !== 'win32') return { missing: true };
+  try {
+    const r = spawnSync('reg', ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid'], { encoding: 'utf8', timeout: 4000, windowsHide: true });
+    if (r.error) return r.error.code === 'ETIMEDOUT' ? { transient: true } : { missing: true };
+    if (r.signal) return { transient: true }; // killed (by the timeout or from outside): says nothing about the machine
+    const guid = (/MachineGuid\s+REG_SZ\s+(\S+)/i.exec(r.stdout || '') || [])[1] || '';
+    return guid ? { guid } : { missing: true };
+  } catch { return { transient: true }; }
+}
+
+function makeDeviceId({ readGuid, kv, hostname, now = Date.now }) {
+  let cached = null;
+  let retryAt = 0;
+  return function getDeviceId() {
+    if (cached) return cached;
+    if (now() < retryAt) return null;
+    const r = readGuid();
+    if (r.transient) { retryAt = now() + DEVICE_RETRY_MS; return null; }
+    let seed = r.guid;
+    if (!seed) {
+      // No machine id on this system: a random one kept in the config (copying the config copies it, but the stored login is DPAPI-bound anyway).
+      seed = kv.get('deviceSeed');
+      if (!seed) { seed = crypto.randomBytes(16).toString('hex'); kv.set('deviceSeed', seed); }
+      seed += hostname();
+    }
+    cached = crypto.createHash('sha256').update(`eternal-launcher-device\n${seed}`).digest('hex').slice(0, 32);
+    return cached;
+  };
+}
+const deviceId = makeDeviceId({ readGuid: readMachineGuid, kv: store, hostname: os.hostname });
+const DEVICE_UNKNOWN = 'Не удалось определить этот компьютер (Windows не ответила вовремя). Попробуйте ещё раз через несколько секунд.';
+function requireDeviceId() {
+  const id = deviceId();
+  if (!id) throw new Error(DEVICE_UNKNOWN);
+  return id;
 }
 
 // --- token check ---
-function parseToken(token) {
+function parseToken(token, key = publicKey) {
   if (typeof token !== 'string' || token.length > 2048) return null;
   const [payloadB64, sig, extra] = token.split('.');
   if (!payloadB64 || !sig || extra !== undefined) return null;
   try {
-    const ok = crypto.verify(null, Buffer.from(`eternal-launcher-license\n${payloadB64}`), publicKey, Buffer.from(sig, 'base64url'));
+    const ok = crypto.verify(null, Buffer.from(`eternal-launcher-license\n${payloadB64}`), key, Buffer.from(sig, 'base64url'));
     if (!ok) return null;
     const p = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
     if (p.v !== 1 || typeof p.u !== 'string' || typeof p.d !== 'string' || !Number.isFinite(p.exp) || !Number.isFinite(p.iat)) return null;
@@ -70,26 +96,55 @@ function parseToken(token) {
   } catch { return null; }
 }
 
-// The clock the check runs on can't go back past the last moment we saw: winding Windows back
-// to extend an expired license doesn't work.
-function effectiveNow() {
-  const now = Date.now();
-  const seen = Number(store.get('licenseSeen')) || 0;
-  const t = Math.max(now, seen);
-  if (t - seen > 60 * 1000) store.set('licenseSeen', t);
-  return t;
+// The latest moment the launcher has seen while holding a license, so that winding Windows back doesn't extend an expired one.
+// It is kept together with the iat of the license it was seen under ({ iat, seen } in 'licenseClock') and is trusted only for that same
+// license: a clock that once ran a year ahead must not make every later license (issued by the site at the real time) look expired.
+// The rollback guard still holds: a license can't be replaced without the site signing a new one (a new iat), and the site signs by its own clock.
+// 'licenseSeen' (a bare number, before this record existed) is trusted only up to the license's iat + slack: beyond that it can't be told from
+// a clock that ran ahead before this license was issued.
+function trustedSeen(p, clock) {
+  if (clock && typeof clock === 'object') return clock.iat === p.iat && Number.isFinite(clock.seen) ? clock.seen : 0;
+  const legacy = Number(clock) || 0;
+  return legacy <= p.iat + CLOCK_SLACK_MS ? legacy : 0;
 }
 
-function current() {
+// Pure check of a license token: signature, device, clock. -> { valid, reason, username?, expiresAt?, subscriptionEnds?, payload?, at? }
+// `clock` is the stored 'licenseClock' record (or the old 'licenseSeen' number); `at` is the time the check ran on (to be stored back).
+function evaluateLicense(token, { publicKey: key, deviceId: device, now, clock }) {
+  const p = parseToken(token, key);
+  if (!p) return { valid: false, reason: 'invalid' };
+  if (!device) return { valid: false, reason: 'device_unknown', username: p.u };
+  if (p.d !== device) return { valid: false, reason: 'device' };
+  const at = Math.max(now, trustedSeen(p, clock));
+  if (p.iat - CLOCK_SLACK_MS > at) return { valid: false, reason: 'clock', at, payload: p };
+  if (p.exp <= at) return { valid: false, reason: 'expired', username: p.u, at, payload: p };
+  return { valid: true, username: p.u, expiresAt: p.exp, subscriptionEnds: p.subEnd || null, payload: p, at };
+}
+
+function currentUncached() {
   const lic = store.get('license');
   if (!lic || !lic.token) return { valid: false, reason: 'none' };
-  const p = parseToken(lic.token);
-  if (!p) return { valid: false, reason: 'invalid' };
-  if (p.d !== deviceId()) return { valid: false, reason: 'device' };
-  const now = effectiveNow();
-  if (p.iat - CLOCK_SLACK_MS > now) return { valid: false, reason: 'clock' };
-  if (p.exp <= now) return { valid: false, reason: 'expired', username: p.u };
-  return { valid: true, username: p.u, expiresAt: p.exp, subscriptionEnds: p.subEnd || null, payload: p };
+  const clock = store.get('licenseClock') ?? store.get('licenseSeen');
+  const c = evaluateLicense(lic.token, { publicKey, deviceId: deviceId(), now: Date.now(), clock });
+  if (c.payload && Number.isFinite(c.at)) {
+    const seen = clock && typeof clock === 'object' && clock.iat === c.payload.iat ? clock.seen : -Infinity;
+    if (c.at - seen > 60 * 1000) store.set('licenseClock', { iat: c.payload.iat, seen: c.at });
+  }
+  const { at, ...rest } = c; // eslint-disable-line no-unused-vars
+  return rest;
+}
+
+// isValid() runs before every IPC call of the window (ipc.js): reading the store parses the whole launcher-config.json and the signature check
+// is an Ed25519 verify, so the answer is reused for a few seconds. Any write to the store (store.version: login, logout, a new license, the
+// clock record) drops it at once.
+const CURRENT_TTL_MS = 3000;
+let currentCache = null; // { at, version, value }
+function current() {
+  const t = Date.now();
+  if (currentCache && currentCache.version === store.version && t - currentCache.at >= 0 && t - currentCache.at < CURRENT_TTL_MS) return currentCache.value;
+  const value = currentUncached();
+  currentCache = { at: t, version: store.version, value };
+  return value;
 }
 
 function isValid() {
@@ -142,15 +197,19 @@ async function api(pathname, { method = 'GET', body, bearer } = {}) {
   return { status: res.status, ok: res.ok, data: data && typeof data === 'object' ? data : {} };
 }
 
+// username: the account the license was asked for; null when it isn't known here (a background refresh of a license that no longer
+// parses or belongs to another device) - then the signed token's own account is taken, it came back for our own site session.
 function storeLicense(token, username) {
   const p = parseToken(token);
-  if (!p || p.d !== deviceId() || p.u !== String(username || '').toLowerCase()) throw new Error('Сервер вернул некорректную лицензию.');
+  if (!p || p.d !== requireDeviceId() || (username != null && p.u !== String(username).toLowerCase())) throw new Error('Сервер вернул некорректную лицензию.');
   store.set('license', { token });
-  store.set('licenseSeen', Math.max(Date.now(), Number(store.get('licenseSeen')) || 0));
+  // The clock record starts at the site's own time of issue, not at max(old record, now): see trustedSeen().
+  store.set('licenseClock', { iat: p.iat, seen: p.iat });
+  store.delete('licenseSeen');
 }
 
 async function requestLicense(jwt) {
-  const r = await api('/api/launcher/license', { method: 'POST', bearer: jwt, body: { deviceId: deviceId() } });
+  const r = await api('/api/launcher/license', { method: 'POST', bearer: jwt, body: { deviceId: requireDeviceId() } });
   return r;
 }
 
@@ -270,7 +329,7 @@ function refresh({ force = false } = {}) {
       if (!force && cur.valid && Date.now() - cur.payload.iat < REFRESH_AFTER_MS) return { ok: true, ...status() };
       const r = await requestLicense(jwt);
       if (r.ok && typeof r.data.token === 'string') {
-        storeLicense(r.data.token, cur.username || r.data.username);
+        storeLicense(r.data.token, cur.username || r.data.username || null);
         return { ok: true, ...status() };
       }
       if (r.status === 401) { if (!siteOverridden()) store.delete('licenseAuth'); return { ok: false, error: 'Сессия на сайте истекла — войдите заново.', ...status() }; }
@@ -302,9 +361,13 @@ async function siteRequest(pathname, { method = 'GET', body } = {}) {
 function logout() {
   store.delete('license');
   store.delete('licenseAuth');
+  // The clock record belongs to the license just dropped; the next one starts from the site's time of issue (storeLicense).
+  store.delete('licenseClock');
+  store.delete('licenseSeen');
   return { ok: true, ...status() };
 }
 
 module.exports = {
   isValid, status, login, tgStart, tgStatus, tgFinish, refresh, logout, siteRequest, siteUrl, hasSiteAuth, siteBearer,
+  evaluateLicense, makeDeviceId, deviceId, CLOCK_SLACK_MS,
 };

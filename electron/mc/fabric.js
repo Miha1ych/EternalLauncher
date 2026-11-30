@@ -1,4 +1,8 @@
+const fs = require('fs');
+const path = require('path');
 const { explainStatus } = require('./netFetch');
+const paths = require('./paths');
+const { assertVersionString } = require('./safe');
 
 const FABRIC_META = 'https://meta.fabricmc.net/v2/versions';
 const QUILT_META = 'https://meta.quiltmc.org/v3/versions';
@@ -13,10 +17,39 @@ async function getFabricLoaderVersions(mcVersion, meta = FABRIC_META) {
   }));
 }
 
-async function getFabricProfile(mcVersion, loaderVersion, meta = FABRIC_META) {
-  const res = await fetch(`${meta}/loader/${encodeURIComponent(mcVersion)}/${encodeURIComponent(loaderVersion)}/profile/json`);
-  if (!res.ok) throw new Error(explainStatus('Не удалось получить профиль Fabric', res.status, 'meta.fabricmc.net'));
-  return res.json();
+// The loader profile is fetched at every launch (so a fixed profile reaches the player), and kept as versions/<id>/<id>.json like the
+// official launcher does. When the meta server is out of reach (no internet, blocked) the kept copy is used: before, an installed
+// Fabric/Quilt build could not start offline at all. id = "<kind>-loader-<loader>-<mc>", the name the meta server itself gives.
+async function profileWithCache(kind, mcVersion, loaderVersion, url, what, host) {
+  assertVersionString(String(mcVersion), 'версия Minecraft'); // both go into a file path below
+  assertVersionString(String(loaderVersion), 'версия загрузчика');
+  const id = `${kind}-loader-${loaderVersion}-${mcVersion}`;
+  const file = path.join(paths.versionsDir(), id, `${id}.json`);
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(explainStatus(what, res.status, host));
+    const profile = await res.json();
+    if (!profile || typeof profile.mainClass !== 'string') throw new Error(`${what}: сервер вернул не профиль`);
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(profile));
+    } catch { /* not kept: the next offline start will say so */ }
+    return profile;
+  } catch (err) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (saved && typeof saved.mainClass === 'string') return saved;
+    } catch { /* never fetched on this computer */ }
+    throw err;
+  }
+}
+
+function getFabricProfile(mcVersion, loaderVersion, meta = FABRIC_META) {
+  return profileWithCache(
+    'fabric', mcVersion, loaderVersion,
+    `${meta}/loader/${encodeURIComponent(mcVersion)}/${encodeURIComponent(loaderVersion)}/profile/json`,
+    'Не удалось получить профиль Fabric', 'meta.fabricmc.net',
+  );
 }
 
 // Orders versions like 0.30.1, 0.30.1-beta.4 by semver (a release is newer
@@ -55,10 +88,12 @@ async function getQuiltLoaderVersions(mcVersion) {
     .sort((a, b) => compareSemver(b.loaderVersion, a.loaderVersion));
 }
 
-async function getQuiltProfile(mcVersion, loaderVersion) {
-  const res = await fetch(`${QUILT_META}/loader/${encodeURIComponent(mcVersion)}/${encodeURIComponent(loaderVersion)}/profile/json`);
-  if (!res.ok) throw new Error(explainStatus('Не удалось получить профиль Quilt', res.status, 'meta.quiltmc.org'));
-  return res.json();
+function getQuiltProfile(mcVersion, loaderVersion) {
+  return profileWithCache(
+    'quilt', mcVersion, loaderVersion,
+    `${QUILT_META}/loader/${encodeURIComponent(mcVersion)}/${encodeURIComponent(loaderVersion)}/profile/json`,
+    'Не удалось получить профиль Quilt', 'meta.quiltmc.org',
+  );
 }
 
 module.exports = {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useResetScroll } from '../utils/useResetScroll.js';
 import { searchProjects, getCategoryTags, getGameVersions } from '../api/modrinth.js';
 import { categoryLabel, CATEGORY_HEADERS } from '../utils/categoryNames.js';
@@ -34,7 +34,9 @@ const SIDES = [{ id: 'client', label: 'Клиент' }, { id: 'server', label: '
 
 const toggled = (set, value) => { const next = new Set(set); if (next.has(value)) next.delete(value); else next.add(value); return next; };
 
-export default function ProjectBrowser({ allowedTypes = ['modpack', 'mod'], initialType, onOpenProject }) {
+export default function ProjectBrowser({
+  allowedTypes = ['modpack', 'mod'], initialType, onOpenProject, renderProjectAction, allowCurseForgeShaders = false,
+}) {
   const [platform, setPlatform] = useState('modrinth');
   const [type, setType] = useState(initialType || allowedTypes[0]);
   const [query, setQuery] = useState('');
@@ -51,16 +53,18 @@ export default function ProjectBrowser({ allowedTypes = ['modpack', 'mod'], init
   const [allCategories, setAllCategories] = useState([]);
   const [cfCategories, setCfCategories] = useState([]);
   const [versions, setVersions] = useState([]);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const filtersId = useId();
   const rootRef = useRef(null);
   const reqRef = useRef(0); // the latest request; answers of older ones are thrown away
 
-  // Technic only has modpacks; CurseForge is searched for mods, modpacks and resource packs (texture packs), not for shaders.
+  // Technic only has modpacks.
   const canTechnic = allowedTypes.includes('modpack');
   const filterable = platform !== 'technic';
   const hasLoaders = type === 'mod' || type === 'modpack';
 
   useEffect(() => {
-    if (platform === 'curseforge' && type === 'shader') setType('mod');
+    if (platform === 'curseforge' && type === 'shader' && !allowCurseForgeShaders) setType('mod');
     if (platform === 'technic' && type !== 'modpack') setType('modpack');
     setSort(platform === 'curseforge' ? '2' : 'downloads');
     setCategories(new Set());
@@ -93,7 +97,7 @@ export default function ProjectBrowser({ allowedTypes = ['modpack', 'mod'], init
   }, [allCategories, type]);
 
   const filterKey = `${platform}|${type}|${query}|${sort}|${mcVersion}|${[...loaders]}|${[...sides]}|${[...categories]}|${cfCategory}`;
-  useResetScroll(rootRef, [platform, type, query]);
+  useResetScroll(rootRef, [platform, type, query], renderProjectAction ? '.mod-presets' : '.main-content');
 
   // One page of results for the current search; `offset` > 0 appends to what is shown.
   async function fetchPage(offset) {
@@ -112,7 +116,7 @@ export default function ProjectBrowser({ allowedTypes = ['modpack', 'mod'], init
     const r = await window.api.curseforge.search({
       query, projectType: type, pageSize: PAGE, index: offset, gameVersion: mcVersion || undefined,
       // CurseForge takes one loader at a time
-      loader: loaders.size === 1 ? [...loaders][0] : undefined, categoryId: cfCategory || undefined, sortField: Number(sort),
+      loader: [...loaders][0], categoryId: cfCategory || undefined, sortField: Number(sort),
     });
     if (!r.ok) throw new Error(r.error);
     return { hits: r.hits, total: r.totalCount || r.hits.length };
@@ -163,7 +167,7 @@ export default function ProjectBrowser({ allowedTypes = ['modpack', 'mod'], init
   const hasMore = !!results && results.length < total && platform !== 'technic';
 
   const sidebar = filterable && (
-    <aside className="fp-sidebar sp-sidebar">
+    <aside className="fp-sidebar sp-sidebar" id={filtersId} data-filters-open={filtersOpen}>
       <div className="fp-sidebar-header">
         <span className="fp-sidebar-title">Фильтры</span>
         {anyFilter && <button className="btn-text" onClick={resetFilters}>Сбросить</button>}
@@ -229,30 +233,42 @@ export default function ProjectBrowser({ allowedTypes = ['modpack', 'mod'], init
 
   return (
     <div ref={rootRef}>
-      <div className="pill-tabs">
-        <button className={`pill-tab ${platform === 'modrinth' ? 'active' : ''}`} onClick={() => setPlatform('modrinth')}>Modrinth</button>
-        <button className={`pill-tab ${platform === 'curseforge' ? 'active' : ''}`} onClick={() => setPlatform('curseforge')}>CurseForge</button>
-        {canTechnic && (
-          <button className={`pill-tab ${platform === 'technic' ? 'active' : ''}`} onClick={() => setPlatform('technic')}>Technic</button>
-        )}
+      <div className="project-browser-tabs">
+        <div className="pill-tabs">
+          <button className={`pill-tab ${platform === 'modrinth' ? 'active' : ''}`} onClick={() => setPlatform('modrinth')}>Modrinth</button>
+          <button className={`pill-tab ${platform === 'curseforge' ? 'active' : ''}`} onClick={() => setPlatform('curseforge')}>CurseForge</button>
+          {canTechnic && (
+            <button className={`pill-tab ${platform === 'technic' ? 'active' : ''}`} onClick={() => setPlatform('technic')}>Technic</button>
+          )}
+        </div>
+
+        {allowedTypes.length > 1 && <div className="search-tabs">
+          {allowedTypes.filter((t) => !(platform === 'curseforge' && t === 'shader' && !allowCurseForgeShaders)
+            && !(platform === 'technic' && t !== 'modpack')).map((t) => (
+            <button key={t} className={`search-tab ${type === t ? 'active' : ''}`} onClick={() => setType(t)}>
+              {TYPE_LABELS[t]}
+            </button>
+          ))}
+        </div>}
       </div>
 
-      <div className="search-tabs">
-        {allowedTypes.filter((t) => !(platform === 'curseforge' && t === 'shader') && !(platform === 'technic' && t !== 'modpack')).map((t) => (
-          <button key={t} className={`search-tab ${type === t ? 'active' : ''}`} onClick={() => setType(t)}>
-            {TYPE_LABELS[t]}
+      <div className="sp-search-controls">
+        <div className="search-bar">
+          <SearchIcon width={18} height={18} />
+          <input
+            autoFocus
+            aria-label="Поиск проектов"
+            placeholder={`Поиск: ${TYPE_LABELS[type].toLowerCase()}…`}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
+        {renderProjectAction && filterable && (
+          <button className="btn sp-compact-filters" aria-controls={filtersId} aria-expanded={filtersOpen}
+            onClick={() => setFiltersOpen((open) => !open)}>
+            {anyFilter ? 'Фильтры ✓' : 'Фильтры'}
           </button>
-        ))}
-      </div>
-
-      <div className="search-bar">
-        <SearchIcon width={18} height={18} />
-        <input
-          autoFocus
-          placeholder={`Поиск: ${TYPE_LABELS[type].toLowerCase()}…`}
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
+        )}
       </div>
 
       <div className="sp-body">
@@ -295,7 +311,9 @@ export default function ProjectBrowser({ allowedTypes = ['modpack', 'mod'], init
           ) : (
             <div className="mod-list">
               {results.map((p) => (
-                <ModRow key={`${p.platform}:${p.project_id}`} project={p} onClick={() => onOpenProject(p.project_id, type, p.platform)} />
+                <ModRow key={`${p.platform}:${p.project_id}`} project={p}
+                  action={renderProjectAction?.(p, type)}
+                  onClick={() => onOpenProject(p.project_id, type, p.platform, p)} />
               ))}
               {results.length === 0 && <div className="empty-state">Ничего не найдено.</div>}
             </div>

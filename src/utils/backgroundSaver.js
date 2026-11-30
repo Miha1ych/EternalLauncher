@@ -34,20 +34,30 @@ function pump(ts) {
   }
 }
 
+// Отложенный/очередной кадр отдан настоящему requestAnimationFrame: потребитель держит прежний «ненастоящий» id, и его
+// cancelAnimationFrame должен отменить настоящий кадр, иначе после dispose кадр еще раз выполнится.
+const released = new Map(); // fakeId → realId
+function release(entries) {
+  for (const [id, cb] of entries) {
+    const realId = realRaf((ts) => { released.delete(id); cb(ts); });
+    released.set(id, realId);
+  }
+}
+
 function flushQueue() {
   if (capRaf) { realCancel(capRaf); capRaf = 0; }
-  const list = [...queue.values()];
+  const list = [...queue.entries()];
   queue.clear();
-  list.forEach((cb) => realRaf(cb));
+  release(list);
 }
 
 function apply() {
   const off = enabled && inactive;
   document.documentElement.toggleAttribute('data-inactive', off);
   if (!off && deferred.size) {
-    const list = [...deferred.values()];
+    const list = [...deferred.entries()];
     deferred.clear();
-    list.forEach((cb) => realRaf(cb));
+    release(list);
   }
   return off;
 }
@@ -79,6 +89,7 @@ function install() {
   window.cancelAnimationFrame = (id) => {
     if (deferred.has(id)) deferred.delete(id);
     else if (queue.has(id)) queue.delete(id);
+    else if (released.has(id)) { realCancel(released.get(id)); released.delete(id); }
     else realCancel(id);
   };
   window.addEventListener('blur', evaluate);

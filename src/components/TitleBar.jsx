@@ -14,7 +14,7 @@ export default function TitleBar({
   title, canGoBack, canGoForward, onBack, onForward,
   instances = [], runningIds, preparingIds, onOpenInstance, onStopInstance, installs = [], onDismissInstall, onControlInstall,
 }) {
-  const [maximized, setMaximized] = useState(false);
+  const [, setMaximized] = useState(false);
   const [open, setOpen] = useState(false);
   const [anchor, setAnchor] = useState(null);
   const pillRef = useRef(null);
@@ -28,6 +28,7 @@ export default function TitleBar({
   const running = instances.filter((i) => runningIds?.has(i.id));
   const starting = instances.filter((i) => preparingIds?.has(i.id) && !runningIds?.has(i.id));
   const runningCount = runningIds?.size || 0;
+  const runningLabel = runningCount > 0 ? `Запущено сборок: ${runningCount}` : 'Нет запущенных сборок';
   const downloading = installs.filter(isActiveInstall);
   const shownDownload = downloading[0] || null;
 
@@ -101,9 +102,12 @@ export default function TitleBar({
         <button className="status-pill clickable support-pill" onClick={() => window.api.shell.openExternal(SUPPORT_URL)} title="Техподдержка: Telegram-бот @eternal_minecraft_bot" aria-label="Техподдержка">
           <LifeBuoyIcon width={17} height={17} />
         </button>
-        <button ref={pillRef} className={`status-pill clickable ${open ? 'open' : ''}`} onClick={togglePopover} title="Запущенные сборки">
+        <button ref={pillRef} className={`status-pill clickable titlebar-running ${open ? 'open' : ''}`} onClick={togglePopover} title={runningLabel} aria-label={runningLabel} aria-expanded={open}>
           <span className={`status-dot ${runningCount > 0 ? 'active' : ''}`} />
-          {runningCount > 0 ? `Запущено сборок: ${runningCount}` : 'Нет запущенных сборок'}
+          <span className="titlebar-running-label">{runningLabel}</span>
+          <span className="titlebar-running-compact" aria-hidden="true">
+            <BoxIcon width={16} height={16} />{runningCount}
+          </span>
         </button>
         <div className="window-controls">
           <button onClick={() => window.api.window.minimize()} title="Свернуть"><MinimizeIcon /></button>

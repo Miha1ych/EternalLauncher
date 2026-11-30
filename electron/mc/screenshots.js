@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const { app, BrowserWindow, nativeImage, clipboard, dialog, ClipboardItem } = require('electron');
 const paths = require('./paths');
 const store = require('../store');
+const { safeChild } = require('./safe');
 
 async function listAll() {
   const instances = store.get('instances');
@@ -32,11 +33,11 @@ async function listAll() {
   return results.sort((a, b) => b.mtime - a.mtime);
 }
 
+// The window names a screenshot by build + file name: an existing build, a bare picture name (a trailing dot, ':' or an array would let
+// "delete" / "replace" reach another file).
 function resolveShot(instanceId, filename) {
-  if (!filename || filename.includes('..') || filename.includes('/') || filename.includes('\\')) {
-    throw new Error('Некорректное имя файла');
-  }
-  return path.join(paths.instanceGameDir(instanceId), 'screenshots', filename);
+  if (typeof filename !== 'string' || !/\.(png|jpe?g)$/i.test(filename)) throw new Error('Некорректное имя файла');
+  return safeChild(path.join(paths.knownInstanceGameDir(instanceId), 'screenshots'), filename);
 }
 
 // nativeImage decoding/resizing is unavoidably synchronous CPU work in

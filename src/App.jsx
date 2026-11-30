@@ -1,11 +1,12 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import TitleBar from './components/TitleBar.jsx';
 import Sidebar from './components/Sidebar.jsx';
+import NewsDialog from './components/NewsDialog.jsx';
+import { launcherNews } from './news.js';
 import Home from './pages/Home.jsx';
 import Library from './pages/Library.jsx';
 import Instance from './pages/Instance.jsx';
 import HomePlay from './pages/HomePlay.jsx';
-import PremiumModal from './components/PremiumModal.jsx';
 import { setBackgroundSaver, setFrameCap } from './utils/backgroundSaver.js';
 import HomeLayoutChoice from './components/HomeLayoutChoice.jsx';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
@@ -44,11 +45,13 @@ function lazyPage(load) {
 const Search = lazyPage(() => import('./pages/Search.jsx'));
 const Settings = lazyPage(() => import('./pages/Settings.jsx'));
 const Skins = lazyPage(() => import('./pages/Skins.jsx'));
+const Premium = lazyPage(() => import('./pages/Premium.jsx'));
 const Screenshots = lazyPage(() => import('./pages/Screenshots.jsx'));
 const Schematics = lazyPage(() => import('./pages/Schematics.jsx'));
 const Stats = lazyPage(() => import('./pages/Stats.jsx'));
 const ProjectPage = lazyPage(() => import('./components/ProjectPage.jsx'));
 const YearRecap = lazyPage(() => import('./components/YearRecap.jsx'));
+const MyServer = lazyPage(() => import('./pages/MyServer.jsx'));
 
 // An install call that throws (instead of answering { ok: false }) would leave its card
 // "downloading" forever and the same pack impossible to start again — turn it into an error result.
@@ -61,8 +64,11 @@ async function runInstallCall(fn) {
 }
 
 const PAGE_TITLES = {
-  home: 'Главная', search: 'Поиск', library: 'Библиотека', settings: 'Настройки', skins: 'Скины', screenshots: 'Скриншоты', project: 'Проект', schematics: 'Схематики', stats: 'Статистика',
+  premium: 'Премиум',
+  home: 'Главная', search: 'Поиск', library: 'Библиотека', settings: 'Настройки', skins: 'Скины', screenshots: 'Скриншоты', project: 'Проект', schematics: 'Схематики', stats: 'Статистика', myserver: 'Наш сервер',
 };
+const NEWS_READ_KEY = 'eternal.news.lastRead';
+const latestNewsId = launcherNews[0].id;
 
 export default function App() {
   const [history, setHistory] = useState([{ page: 'home', params: {} }]);
@@ -80,6 +86,10 @@ export default function App() {
   const scrollByIndex = useRef({}); // main-content scroll position per history entry
   const [searchVisited, setSearchVisited] = useState(false); // keep the Search page alive (hidden) while a project is open
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const newsDialogRef = useRef(null);
+  const [newsUnread, setNewsUnread] = useState(() => {
+    try { return localStorage.getItem(NEWS_READ_KEY) !== latestNewsId; } catch { return true; }
+  });
   const [settings, setSettings] = useState(null);
   const [dataReady, setDataReady] = useState(false);
   const [minTimeElapsed, setMinTimeElapsed] = useState(false);
@@ -266,6 +276,7 @@ export default function App() {
     const binding = settings?.keybindings?.commandPalette || DEFAULT_KEYBINDINGS.commandPalette;
     function onKeyDown(e) {
       if (!matchesBinding(e, binding)) return;
+      if (newsDialogRef.current?.open) return;
       // The file/screenshot editors have their own Ctrl+F (find in file) — leave it to them.
       if (document.querySelector('.shot-editor-overlay')) return;
       e.preventDefault();
@@ -294,6 +305,7 @@ export default function App() {
   useEffect(() => { if (current.page === 'search') setSearchVisited(true); }, [current.page]);
 
   function navigate(page, params = {}) {
+    if (page === 'premium' && current.page === 'premium') return;
     saveScroll();
     const next = history.slice(0, historyIndex + 1);
     next.push({ page, params });
@@ -301,14 +313,11 @@ export default function App() {
     setHistoryIndex(next.length - 1);
   }
 
-  // Окна поверх приложения (например «Твой Премиум») просят перейти на страницу событием, а не получают navigate в пропсах.
-  const navRef = useRef(null);
-  navRef.current = navigate;
-  useEffect(() => {
-    const onNav = (e) => { const d = e.detail || {}; if (typeof d.page === 'string') navRef.current(d.page, d.params || {}); };
-    window.addEventListener('eternal:navigate', onNav);
-    return () => window.removeEventListener('eternal:navigate', onNav);
-  }, []);
+  function changeSkinsView(view) {
+    setHistory((entries) => entries.map((entry, index) => (
+      index === historyIndex ? { ...entry, params: { ...entry.params, view } } : entry
+    )));
+  }
 
   function goBack() {
     if (historyIndex > 0) { saveScroll(); setHistoryIndex(historyIndex - 1); }
@@ -537,11 +546,17 @@ export default function App() {
   }, [showApp]);
   // «Игровой» вид главного экрана работает без боковой панели: переходы — карточки на самом экране.
   const gameHome = current.page === 'home' && settings?.homeLayout === 'play';
+  function openNews() {
+    if (!newsDialogRef.current) return;
+    newsDialogRef.current.showModal();
+    if (!newsUnread) return;
+    setNewsUnread(false);
+    try { localStorage.setItem(NEWS_READ_KEY, latestNewsId); } catch { /* storage unavailable */ }
+  }
 
   return (
     <div className={`app-shell ${gameHome ? 'no-sidebar' : ''}`}>
       {!showApp && <LoadingScreen />}
-      <PremiumModal account={account} />
       {/* Один раз после входа: какой главный экран нужен (тем, кто уже включил «Игровой» вручную, не предлагаем) */}
       {showApp && settings && settings.homeLayoutChosen !== true && settings.homeLayout !== 'play' && (
         <HomeLayoutChoice onChoose={(layout) => { window.api.settings.set({ homeLayout: layout, homeLayoutChosen: true }).then(setSettings); }} />
@@ -563,7 +578,7 @@ export default function App() {
         onOpenInstance={openInstance}
         onStopInstance={stopInstance}
       />
-      {!gameHome && <Sidebar page={current.page === 'project' ? 'search' : current.page} onNavigate={navigate} account={account} onAccountChange={setAccount} showBuilderTools={!!settings?.showBuilderTools} showStats={showStatsTab} showSearch={showSearchPage} />}
+      {!gameHome && <Sidebar page={current.page === 'project' ? 'search' : current.page} onNavigate={navigate} onOpenNews={openNews} newsUnread={newsUnread} account={account} onAccountChange={setAccount} showBuilderTools={!!settings?.showBuilderTools} showStats={showStatsTab} showSearch={showSearchPage} />}
       <div className={`main-content ${gameHome ? 'hp-main' : ''}`}>
       {/* Search keeps its own boundary and stays mounted (hidden) while a project is open, so its query/results survive going back. */}
       {showSearchPage && (searchVisited || current.page === 'search') && (
@@ -583,6 +598,8 @@ export default function App() {
             instances={instances}
             account={account}
             onNavigate={navigate}
+            onOpenNews={openNews}
+            newsUnread={newsUnread}
             onOpenInstance={openInstance}
           />
         )}
@@ -595,6 +612,7 @@ export default function App() {
             onInstanceUpdated={handleInstanceRenamed}
             onInstanceDeleted={handleInstanceDeleted}
             onOpenLibraryFolder={(folderId) => navigate('library', { folderId })}
+            onOpenMyServer={() => navigate('myserver')}
           />
         )}
         {current.page === 'project' && (
@@ -646,12 +664,14 @@ export default function App() {
           />
         )}
         {current.page === 'settings' && (
-          <Settings account={account} onAccountChange={setAccount} onSettingsChange={setSettings} updater={updater} />
+          <Settings account={account} onAccountChange={setAccount} onSettingsChange={setSettings} updater={updater} onNavigate={navigate} />
         )}
         {current.page === 'skins' && (
-          <Skins account={account} onAccountChange={setAccount} initialView={current.params?.view} />
+          <Skins account={account} onAccountChange={setAccount} view={current.params.view} onViewChange={changeSkinsView} onNavigate={navigate} />
         )}
+        {current.page === 'premium' && <Premium account={account} onNavigate={navigate} />}
         {current.page === 'screenshots' && <Screenshots />}
+        {current.page === 'myserver' && <MyServer />}
         {current.page === 'schematics' && settings?.showBuilderTools && <Schematics instances={instances} />}
         {current.page === 'stats' && showStatsTab && <Stats instances={instances} onOpenRecap={openRecap} onInstanceChanged={handleInstanceRenamed} />}
         </Suspense>
@@ -659,6 +679,7 @@ export default function App() {
       </div>
 
       <UpdateBanner updater={updater} />
+      <NewsDialog dialogRef={newsDialogRef} />
 
       {recap && (
         <ErrorBoundary key="year-recap">

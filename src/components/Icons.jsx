@@ -3,6 +3,12 @@ const base = { width: 21, height: 21, viewBox: '0 0 24 24', fill: 'none', stroke
 export const StarIcon = (p) => (
   <svg {...base} fill="currentColor" strokeWidth={1.4} {...p}><path d="m12 3 2.6 5.6 6.1.7-4.5 4.2 1.2 6L12 16.5 6.6 19.5l1.2-6L3.3 9.3l6.1-.7L12 3Z" /></svg>
 );
+export const PaletteIcon = (p) => (
+  <svg {...base} {...p}>
+    <path d="M12 3a9 9 0 1 0 0 18h1.5a1.5 1.5 0 0 0 1.1-2.5 1.4 1.4 0 0 1 1-2.4H17a4 4 0 0 0 4-4C21 7 17 3 12 3Z" />
+    <path d="M7.5 12h.01M9.5 7.5h.01M14 7.5h.01M17 11h.01" />
+  </svg>
+);
 export const HomeIcon = (p) => (
   <svg {...base} {...p}><path d="M3 11.5 12 4l9 7.5" /><path d="M5 10v9a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1v-9" /></svg>
 );

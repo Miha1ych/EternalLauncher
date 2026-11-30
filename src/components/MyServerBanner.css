@@ -1,0 +1,16 @@
+/* Карточка «Наш сервер» на классической главной (pages/Home.jsx) */
+.ms-banner {
+  position: relative; overflow: hidden; display: flex; align-items: center; gap: 18px; width: 100%; min-height: 112px; margin-top: 30px;
+  padding: 18px 24px; text-align: left; font: inherit; color: var(--text); cursor: pointer;
+  border-color: color-mix(in srgb, var(--wine) 60%, transparent); transition: border-color .15s, transform .15s var(--ease-out), box-shadow .15s;
+}
+.ms-banner:hover { border-color: var(--glass-border-strong); transform: translateY(-2px); box-shadow: 0 10px 30px rgba(var(--wine-rgb), 0.22); }
+.ms-banner-bg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0.55; pointer-events: none; }
+.ms-banner-shade { position: absolute; inset: 0; pointer-events: none; background: linear-gradient(90deg, rgba(var(--dark-rgb), 0.9) 0%, rgba(var(--dark-rgb), 0.55) 50%, rgba(var(--wine-rgb), 0.18) 100%); }
+.ms-banner > :not(.ms-banner-bg):not(.ms-banner-shade) { position: relative; }
+.ms-banner .hp-shortcut-icon { background: rgba(var(--dark-rgb), 0.5); }
+.ms-banner-text { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; }
+.ms-banner-kicker { font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: .08em; color: rgb(var(--rose-rgb)); }
+.ms-banner-title { font-family: var(--font-display); font-size: 20px; font-weight: 700; }
+.ms-banner-sub { font-size: 13px; font-weight: 600; color: var(--text-dim); }
+.ms-banner-go { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; pointer-events: none; }

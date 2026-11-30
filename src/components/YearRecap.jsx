@@ -2,14 +2,21 @@
 // и с главного экрана, и из «Статистики».
 // Считает src/utils/recap.js из истории сессий; в конце картинка-карточка, которую можно сохранить и выложить.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { computeRecap, plural } from '../utils/recap.js';
+import { computeRecap, dayKey, plural } from '../utils/recap.js';
 import { BoxIcon } from './Icons.jsx';
 import { NickText } from './PremiumButton.jsx';
 import { bytesToDataUrl } from '../utils/thumbs.js';
+import { drawRecapLandscape } from './recapArtwork.js';
+import { drawRecapPostcard } from './recapPostcard.js';
+import RecapMusic from './RecapMusic.jsx';
+import './YearRecap.css';
 
 const SLIDE_MS = 7000;
-const reduceMotion = () => document.documentElement.dataset.reduceMotion === 'true';
+const reduceMotion = () => document.documentElement.dataset.reduceMotion === 'true'
+  || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 const hoursOf = (ms) => ms / 3600000;
+const monthLabel = new Intl.DateTimeFormat('ru-RU', { month: 'short' });
+const dateLabel = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'long' });
 // Время игры в часах, без «дней» (в итогах «9 дней» про игру читается странно): 45 мин, 3 ч 20 мин, 216 ч
 function dur(ms) {
   const min = Math.round(ms / 60000);
@@ -42,10 +49,38 @@ function Bars({ values, highlight, labels, height = 96 }) {
   return (
     <div className="yr-bars" style={{ height }}>
       {values.map((v, i) => (
-        <div className="yr-bar-col" key={i} title={labels ? `${labels[i]}: ${dur(v)}` : undefined}>
-          <div className={`yr-bar ${i === highlight ? 'hot' : ''}`} style={{ height: `${Math.max(v > 0 ? 4 : 0, (v / max) * 100)}%`, animationDelay: `${i * 22}ms` }} />
+        <div className="yr-bar-col" key={i} title={labels ? `${labels[i]}: ${v ? dur(v) : '0 мин'}` : undefined}>
+          <div className={`yr-bar ${i === highlight ? 'hot' : ''}`} style={{ height: `${Math.max(v > 0 ? 4 : 0, (v / max) * 100)}%` }} />
         </div>
       ))}
+    </div>
+  );
+}
+
+function PlayCalendar({ year, days, bestDay, now }) {
+  const max = Math.max(1, bestDay?.ms || 0);
+  return (
+    <div className="yr-calendar" aria-label="Календарь игрового времени">
+      {Array.from({ length: 12 }, (_, month) => {
+        const first = new Date(year, month, 1);
+        const offset = (first.getDay() + 6) % 7;
+        const length = new Date(year, month + 1, 0).getDate();
+        return (
+          <div className="yr-month" key={month}>
+            <b>{monthLabel.format(first).replace(/\.$/, '')}</b>
+            <div className="yr-month-days">
+              {Array.from({ length: offset }, (_, i) => <span key={`offset-${i}`} />)}
+              {Array.from({ length }, (_, i) => {
+                const date = new Date(year, month, i + 1);
+                const ms = days.get(dayKey(date)) || 0;
+                const level = ms ? Math.min(4, Math.ceil(4 * Math.sqrt(ms / max))) : 0;
+                return <span key={i} data-level={level} className={date > now ? 'future' : undefined}
+                  title={`${dateLabel.format(date)} · ${ms ? dur(ms) : '0 мин'}`} />;
+              })}
+            </div>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -59,153 +94,20 @@ function loadImg(src) {
   });
 }
 
-function rr(c, x, y, w, h, r) {
-  c.beginPath();
-  c.roundRect(x, y, w, h, r);
-}
-
-// Картинка для публикации: 1080 × 1350. Сверху кадр из игры (случайный скриншот; без него — ночная сцена), поверх ник и тип игрока,
-// дальше главное число, график по месяцам и плитки с цифрами года.
-function drawCard(canvas, r, nick, shot) {
-  const W = 1080;
-  const H = 1350;
-  canvas.width = W; canvas.height = H;
-  const c = canvas.getContext('2d');
-  const HERO = 620;
-
-  // фон
-  const bg = c.createLinearGradient(0, 0, 0, H);
-  bg.addColorStop(0, '#2a0f1f'); bg.addColorStop(0.5, '#150a14'); bg.addColorStop(1, '#0d060c');
-  c.fillStyle = bg; c.fillRect(0, 0, W, H);
-  const glow = (x, y, rad, col) => { const g = c.createRadialGradient(x, y, 0, x, y, rad); g.addColorStop(0, col); g.addColorStop(1, 'rgba(0,0,0,0)'); c.fillStyle = g; c.fillRect(0, 0, W, H); };
-  glow(960, 700, 520, 'rgba(255,120,170,0.20)');
-  glow(120, 1180, 480, 'rgba(255,200,120,0.10)');
-
-  // верх: кадр из игры или ночная сцена
-  c.save();
-  c.beginPath(); c.rect(0, 0, W, HERO); c.clip();
-  if (shot) {
-    const s = Math.max(W / shot.width, HERO / shot.height);
-    const sw = shot.width * s; const sh = shot.height * s;
-    c.drawImage(shot, (W - sw) / 2, (HERO - sh) / 2, sw, sh);
-    c.fillStyle = 'rgba(20,8,20,0.18)'; c.fillRect(0, 0, W, HERO);
-  } else {
-    const sky = c.createLinearGradient(0, 0, 0, HERO);
-    sky.addColorStop(0, '#1b0d24'); sky.addColorStop(1, '#5a2347');
-    c.fillStyle = sky; c.fillRect(0, 0, W, HERO);
-    let seed = 7;
-    const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
-    for (let i = 0; i < 90; i += 1) { c.fillStyle = `rgba(255,255,255,${0.15 + rnd() * 0.55})`; const s = 2 + Math.floor(rnd() * 3); c.fillRect(Math.floor(rnd() * W), Math.floor(rnd() * 360), s, s); }
-    c.fillStyle = '#f7e9c9'; c.fillRect(820, 110, 96, 96); c.fillStyle = 'rgba(0,0,0,0.12)'; c.fillRect(842, 134, 26, 26);
-    c.fillStyle = '#7a2f55';
-    for (let x = 0; x < W; x += 40) { const h = 150 + Math.round(Math.sin(x / 140) * 50 + Math.sin(x / 57) * 20); c.fillRect(x, HERO - h, 40, h); }
-  }
-  // затемнение вниз, чтобы кадр плавно уходил в фон
-  const fade = c.createLinearGradient(0, HERO - 300, 0, HERO);
-  fade.addColorStop(0, 'rgba(21,10,20,0)'); fade.addColorStop(1, 'rgba(21,10,20,1)');
-  c.fillStyle = fade; c.fillRect(0, HERO - 300, W, 300);
-  const top = c.createLinearGradient(0, 0, 0, 200);
-  top.addColorStop(0, 'rgba(13,6,12,0.65)'); top.addColorStop(1, 'rgba(13,6,12,0)');
-  c.fillStyle = top; c.fillRect(0, 0, W, 200);
-  c.restore();
-
-  // шапка
-  c.textBaseline = 'alphabetic';
-  rr(c, 64, 56, 330, 60, 30); c.fillStyle = 'rgba(255,255,255,0.14)'; c.fill();
-  rr(c, 64, 56, 330, 60, 30); c.strokeStyle = 'rgba(255,255,255,0.35)'; c.lineWidth = 2; c.stroke();
-  c.fillStyle = '#fff'; c.font = '800 26px Unbounded, Manrope, sans-serif'; c.textAlign = 'center';
-  c.fillText(`ИТОГИ ${r.year}`, 64 + 165, 96);
-  c.textAlign = 'right'; c.fillStyle = '#ffe3ee'; c.font = '800 28px Unbounded, Manrope, sans-serif'; c.fillText('ETERNAL', W - 64, 96);
-
-  // ник и тип игрока
-  c.textAlign = 'left';
-  c.shadowColor = 'rgba(0,0,0,0.6)'; c.shadowBlur = 24;
-  c.fillStyle = '#ffffff'; c.font = '800 76px Unbounded, Manrope, sans-serif';
-  let name = nick || 'Игрок';
-  while (c.measureText(name).width > W - 128 && name.length > 3) name = `${name.slice(0, -2)}…`;
-  c.fillText(name, 64, HERO - 62);
-  c.shadowBlur = 0;
-  c.font = '700 30px Manrope, sans-serif';
-  const tw = c.measureText(r.type).width + 44;
-  rr(c, 64, HERO - 40, tw, 50, 25); c.fillStyle = 'rgba(255,159,195,0.22)'; c.fill();
-  rr(c, 64, HERO - 40, tw, 50, 25); c.strokeStyle = 'rgba(255,159,195,0.7)'; c.lineWidth = 2; c.stroke();
-  c.fillStyle = '#ffc2d9'; c.fillText(r.type, 86, HERO - 4);
-
-  // главное число
-  const hrs = Math.round(hoursOf(r.total));
-  const numGrad = c.createLinearGradient(0, 700, 0, 900);
-  numGrad.addColorStop(0, '#ffffff'); numGrad.addColorStop(1, '#ff9fc3');
-  c.fillStyle = numGrad; c.font = '800 220px Unbounded, Manrope, sans-serif';
-  c.fillText(String(hrs), 56, 860);
-  const numW = c.measureText(String(hrs)).width;
-  c.fillStyle = '#ffc2d9'; c.font = '700 40px Manrope, sans-serif';
-  c.fillText(`${plural(hrs, 'час', 'часа', 'часов')} в Minecraft`, 64, 918);
-
-  // график по месяцам справа от числа
-  const gx = Math.max(64 + numW + 50, 600); const gw = W - 64 - gx; const gy = 700; const gh = 190;
-  if (gw > 160) {
-    const max = Math.max(1, ...r.months);
-    const bw = gw / 12;
-    for (let m = 0; m < 12; m += 1) {
-      const h = Math.max(r.months[m] > 0 ? 8 : 0, (r.months[m] / max) * gh);
-      const x = gx + m * bw + 3;
-      if (m === r.busiestMonth) { const g = c.createLinearGradient(0, gy + gh - h, 0, gy + gh); g.addColorStop(0, '#ffcf8a'); g.addColorStop(1, '#ff9fc3'); c.fillStyle = g; } else c.fillStyle = 'rgba(255,255,255,0.22)';
-      rr(c, x, gy + gh - h, bw - 6, h, 6); c.fill();
-    }
-    c.fillStyle = 'rgba(255,255,255,0.55)'; c.font = '700 22px Manrope, sans-serif'; c.textAlign = 'left';
-    c.fillText('по месяцам', gx, gy - 14);
-  }
-
-  // три плитки
-  const tiles = [
-    [String(r.count), plural(r.count, 'запуск', 'запуска', 'запусков')],
-    [String(r.activeDays), `${plural(r.activeDays, 'день', 'дня', 'дней')} в игре`],
-    [String(r.bestStreak), `${plural(r.bestStreak, 'день', 'дня', 'дней')} подряд`],
-  ];
-  const tw3 = (W - 128 - 40) / 3;
-  tiles.forEach(([big, small], k) => {
-    const x = 64 + k * (tw3 + 20); const y = 968;
-    rr(c, x, y, tw3, 150, 26);
-    const g = c.createLinearGradient(x, y, x + tw3, y + 150); g.addColorStop(0, 'rgba(255,255,255,0.12)'); g.addColorStop(1, 'rgba(255,255,255,0.05)');
-    c.fillStyle = g; c.fill();
-    rr(c, x, y, tw3, 150, 26); c.strokeStyle = 'rgba(255,255,255,0.14)'; c.lineWidth = 2; c.stroke();
-    c.textAlign = 'left'; c.fillStyle = '#fff'; c.font = '800 66px Unbounded, Manrope, sans-serif'; c.fillText(big, x + 28, y + 80);
-    c.fillStyle = '#d6b8c6'; c.font = '600 27px Manrope, sans-serif'; c.fillText(small, x + 28, y + 122);
-  });
-
-  // любимая сборка
-  const fav = r.top[0];
-  rr(c, 64, 1140, W - 128, 120, 26); c.fillStyle = 'rgba(255,159,195,0.13)'; c.fill();
-  rr(c, 64, 1140, W - 128, 120, 26); c.strokeStyle = 'rgba(255,159,195,0.4)'; c.lineWidth = 2; c.stroke();
-  c.fillStyle = '#ff9fc3'; c.font = '800 22px Manrope, sans-serif'; c.fillText('ЛЮБИМАЯ СБОРКА', 92, 1180);
-  let fname = fav ? fav.name : '—';
-  c.fillStyle = '#fff'; c.font = '800 44px Unbounded, Manrope, sans-serif';
-  while (c.measureText(fname).width > 560 && fname.length > 3) fname = `${fname.slice(0, -2)}…`;
-  c.fillText(fname, 92, 1236);
-  if (fav) {
-    const bx = 700; const bwid = W - 64 - 28 - bx;
-    c.fillStyle = 'rgba(255,255,255,0.15)'; rr(c, bx, 1212, bwid, 14, 7); c.fill();
-    const fill = c.createLinearGradient(bx, 0, bx + bwid, 0); fill.addColorStop(0, '#ff9fc3'); fill.addColorStop(1, '#ffcf8a');
-    c.fillStyle = fill; rr(c, bx, 1212, Math.max(14, bwid * fav.share), 14, 7); c.fill();
-    c.textAlign = 'right'; c.fillStyle = '#ffe3ee'; c.font = '800 30px Manrope, sans-serif'; c.fillText(`${Math.round(fav.share * 100)}% времени`, W - 92, 1186);
-    c.textAlign = 'left';
-  }
-
-  // подвал
-  c.fillStyle = '#ffffff'; c.font = '700 28px Unbounded, Manrope, sans-serif'; c.fillText('Eternal Launcher', 64, H - 36);
-  c.textAlign = 'right'; c.fillStyle = '#d6b8c6'; c.font = '600 26px Manrope, sans-serif'; c.fillText('aestmc.ru', W - 64, H - 36);
-  c.textAlign = 'left';
-}
 
 export default function YearRecap({ sessions, instances, account, now, onClose }) {
   const r = useMemo(() => computeRecap(sessions, instances, now), [sessions, instances, now]);
   const [i, setI] = useState(0);
   const [saveMsg, setSaveMsg] = useState('');
+  const [paused, setPaused] = useState(false);
+  const [saving, setSaving] = useState(false);
   const cardRef = useRef(null);
+  const dialogRef = useRef(null);
   const nick = account?.name || '';
   // Случайные кадры из скриншотов этого года (только с этого компьютера, никуда не отправляются): для отдельной карточки и для картинки
-  const [shots, setShots] = useState([]); // [{ key, url, img, name }]
+  const [shots, setShots] = useState([]);
   const [cardShot, setCardShot] = useState(0); // какой кадр на картинке; -1 — без кадра
+  const [preview, setPreview] = useState(null);
   useEffect(() => {
     let alive = true;
     (async () => {
@@ -222,7 +124,7 @@ export default function YearRecap({ sessions, instances, account, now, onClose }
           const url = await bytesToDataUrl(t.bytes);
           if (!url) return null;
           const img = await loadImg(url);
-          return img ? { key: `${s.instanceId}:${s.filename}`, url, img, name: s.instanceName } : null;
+          return img ? { key: `${s.instanceId}:${s.filename}`, url, img, name: s.instanceName, instanceId: s.instanceId, filename: s.filename } : null;
         }));
         if (alive) setShots(loaded.filter(Boolean));
       } catch { /* без кадров итоги тоже хороши */ }
@@ -230,7 +132,9 @@ export default function YearRecap({ sessions, instances, account, now, onClose }
     return () => { alive = false; };
   }, [r.year]);
 
-  const slides = useMemo(() => {
+  const selectedShot = shots[cardShot];
+  const coverShot = shots[0];
+  const slides = (() => {
     if (r.empty) {
       return [{ key: 'empty', body: () => (
         <>
@@ -243,21 +147,21 @@ export default function YearRecap({ sessions, instances, account, now, onClose }
     const hrs = hoursOf(r.total);
     const list = [
       { key: 'intro', body: () => (
-        <>
-          <div className="yr-kicker">Итоги года</div>
-          <div className="yr-mega">{r.year}</div>
-          <div className="yr-title"><NickText name={nick || 'Игрок'} />, вот как вы играли</div>
-          <div className="yr-sub">Листайте кликом или стрелками</div>
-        </>
+        <div className="yr-cover">
+          {coverShot ? <img className="yr-cover-art" src={coverShot.url} alt="" />
+            : <canvas className="yr-cover-art yr-pixel-art" ref={(canvas) => { if (canvas) drawRecapLandscape(canvas); }} aria-hidden="true" />}
+          <div className="yr-cover-copy">
+            <div className="yr-kicker">Мой год в Minecraft</div>
+            <div className="yr-mega">{r.year}</div>
+            <div className="yr-title"><NickText name={nick || 'Игрок'} /></div>
+          </div>
+        </div>
       ) },
       { key: 'total', body: () => (
         <>
           <div className="yr-kicker">Всего в игре</div>
           <div className="yr-big"><Count value={hrs} decimals={hrs < 10 ? 1 : 0} /><span> ч</span></div>
-          <div className="yr-sub">
-            {hrs >= 24 ? `Это ${(hrs / 24).toFixed(1).replace('.', ',')} суток без перерыва. ` : ''}
-            {r.lotr >= 1 ? `Или ${Math.floor(r.lotr)} ${plural(Math.floor(r.lotr), 'марафон', 'марафона', 'марафонов')} «Властелина колец» в расширенных версиях.` : 'Каждая минута засчитана.'}
-          </div>
+          {hrs >= 24 && <div className="yr-sub">Это {(hrs / 24).toFixed(1).replace('.', ',')} суток в Minecraft.</div>}
         </>
       ) },
       { key: 'sessions', body: () => (
@@ -285,10 +189,10 @@ export default function YearRecap({ sessions, instances, account, now, onClose }
     if (r.top.length) {
       list.push({ key: 'top', body: () => (
         <>
-          <div className="yr-kicker">Больше всего вы играли</div>
+          <div className="yr-kicker">Любимые сборки</div>
           <div className="yr-top">
             {r.top.map((t, n) => (
-              <div className="yr-top-row" key={t.id} style={{ animationDelay: `${n * 140}ms` }}>
+              <div className={`yr-top-row${n === 0 ? ' yr-top-favorite' : ''}`} key={t.id}>
                 <span className="yr-top-n">{n + 1}</span>
                 <span className="yr-top-icon">{t.icon ? <img src={t.icon} alt="" /> : <BoxIcon width={24} height={24} />}</span>
                 <span className="yr-top-body">
@@ -304,11 +208,15 @@ export default function YearRecap({ sessions, instances, account, now, onClose }
     }
     list.push({ key: 'when', body: () => (
       <>
-        <div className="yr-kicker">Когда вы играете</div>
-        <div className="yr-title">{r.type}</div>
-        <Bars values={r.hours} highlight={r.peakHour} labels={r.hours.map((_, h) => `${String(h).padStart(2, '0')}:00`)} />
-        <div className="yr-axis"><span>00</span><span>06</span><span>12</span><span>18</span><span>23</span></div>
-        <div className="yr-sub">Пик в {String(r.peakHour).padStart(2, '0')}:00, любимый день: {r.favWeekdayName}.</div>
+        <div className="yr-kicker">{r.type}</div>
+        <div className="yr-title">Когда вы играли</div>
+        <PlayCalendar year={r.year} days={r.days} bestDay={r.bestDay} now={now} />
+        <div className="yr-calendar-meta">
+          <span>Пик в {String(r.peakHour).padStart(2, '0')}:00 · {r.favWeekdayName}</span>
+          <span className="yr-legend" aria-label="От меньшего игрового времени к большему">
+            Меньше {[0, 1, 2, 3, 4].map((level) => <span key={level} data-level={level} />)} Больше
+          </span>
+        </div>
       </>
     ) });
     list.push({ key: 'months', body: () => (
@@ -335,96 +243,150 @@ export default function YearRecap({ sessions, instances, account, now, onClose }
     if (shots.length) {
       list.push({ key: 'shots', body: () => (
         <>
-          <div className="yr-kicker">Кадры года</div>
-          <div className="yr-title">Что вы снимали</div>
-          <div className={`yr-shots n${Math.min(shots.length, 4)}`}>
-            {shots.slice(0, 4).map((s, n) => (
-              <figure className="yr-shot" key={s.key} style={{ animationDelay: `${n * 160}ms`, '--tilt': `${[-2.4, 1.8, 2.2, -1.6][n]}deg` }}>
-                <img src={s.url} alt="" />
-                <figcaption>{s.name}</figcaption>
-              </figure>
-            ))}
+          <div className="yr-title">Кадры года</div>
+          <div className={`yr-shots${shots.length === 1 ? ' yr-shot-single' : ''}`}>
+            <figure className="yr-shot-main">
+              <img src={(selectedShot || coverShot).url} alt={`Скриншот из сборки «${(selectedShot || coverShot).name}»`} />
+              <figcaption>{(selectedShot || coverShot).name}</figcaption>
+            </figure>
+            {shots.length > 1 && <div className="yr-shot-options">
+              {shots.map((s, n) => (
+                <button type="button" className="yr-shot-option" key={s.key} aria-pressed={n === cardShot}
+                  aria-label={`Выбрать кадр ${n + 1} из сборки «${s.name}» для открытки`}
+                  onClick={() => { setCardShot(n); setPaused(true); }}>
+                  <img src={s.url} alt="" />
+                </button>
+              ))}
+            </div>}
           </div>
+          <div className="yr-sub">Выбранный кадр появится на открытке.</div>
         </>
       ) });
     }
     list.push({ key: 'card', final: true, body: () => (
-      <>
-        <div className="yr-kicker">Ваша карточка</div>
-        <canvas ref={cardRef} className="yr-card" />
-        <div className="yr-actions">
-          <button type="button" className="btn btn-primary" onClick={saveCard}>Сохранить картинку</button>
+      <div className="yr-postcard-layout">
+        <canvas ref={cardRef} className="yr-card" role="img" aria-label={`Открытка «Мой год в Minecraft», ${r.year}`} />
+        <div className="yr-postcard-copy">
+          <div className="yr-title">Ваша открытка</div>
+          <button type="button" className="yr-button yr-button-primary" disabled={saving} onClick={saveCard}>Сохранить PNG</button>
           {shots.length > 0 && (
-            <button type="button" className="btn" onClick={() => setCardShot((n) => (n + 1 >= shots.length ? -1 : n + 1))}>
-              {cardShot < 0 ? 'Добавить кадр' : 'Другой кадр'}
+            <button type="button" className="yr-button" disabled={saving} onClick={() => setCardShot((n) => (n + 1 >= shots.length ? -1 : n + 1))}>
+              {cardShot < 0 ? 'Добавить кадр' : shots.length === 1 ? 'Убрать кадр' : 'Другой кадр'}
             </button>
           )}
-          <button type="button" className="btn" onClick={onClose}>Закрыть</button>
+          <div className="yr-save-status" role="status">{saveMsg}</div>
         </div>
-        {saveMsg && <div className="yr-sub">{saveMsg}</div>}
-      </>
+      </div>
     ) });
     return list;
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [r, nick, saveMsg, shots, cardShot]);
+  })();
 
   const last = slides.length - 1;
   const cur = slides[Math.min(i, last)];
   const next = useCallback(() => setI((n) => Math.min(last, n + 1)), [last]);
   const prev = useCallback(() => setI((n) => Math.max(0, n - 1)), []);
 
-  // картинка рисуется, когда доходим до последней карточки
-  const cardImage = cardShot >= 0 && shots[cardShot] ? shots[cardShot].img : null;
+  // Full-size previews are loaded one at a time. The thumbnail keeps the card usable while loading.
+  useEffect(() => {
+    if (!cur.final || !selectedShot) return undefined;
+    let alive = true;
+    window.api.screenshots.full(selectedShot.instanceId, selectedShot.filename).then(async (result) => {
+      if (!alive || !result?.ok) return;
+      const img = await loadImg(result.dataUrl);
+      if (alive && img) setPreview({ key: selectedShot.key, img });
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [cur.final, selectedShot]);
+
+  const cardImage = selectedShot && preview?.key === selectedShot.key ? preview.img : selectedShot?.img;
   useEffect(() => {
     if (!cur.final || !cardRef.current) return;
-    drawCard(cardRef.current, r, nick, cardImage);
-    // шрифты могут догрузиться после первого рисования: один раз перерисовываем, когда они готовы
-    if (document.fonts?.ready) document.fonts.ready.then(() => { if (cardRef.current) drawCard(cardRef.current, r, nick, cardImage); });
+    const canvas = cardRef.current;
+    let alive = true;
+    drawRecapPostcard(canvas, r, nick, cardImage, dur);
+    document.fonts?.ready.then(() => {
+      if (alive) drawRecapPostcard(canvas, r, nick, cardImage, dur);
+    });
+    return () => { alive = false; };
   }, [cur.final, r, nick, cardImage]);
 
   async function saveCard() {
-    if (!cardRef.current) return;
-    drawCard(cardRef.current, r, nick, cardImage);
-    const res = await window.api.recap.saveCard(cardRef.current.toDataURL('image/png'), `eternal-itogi-${r.year}.png`);
-    setSaveMsg(res?.ok ? 'Картинка сохранена.' : (res?.canceled ? '' : res?.error || 'Не удалось сохранить.'));
+    const canvas = cardRef.current;
+    if (!canvas || saving) return;
+    setSaving(true);
+    setSaveMsg('');
+    try {
+      drawRecapPostcard(canvas, r, nick, cardImage, dur);
+      const res = await window.api.recap.saveCard(canvas.toDataURL('image/png'), `eternal-itogi-${r.year}.png`);
+      setSaveMsg(res?.ok ? 'Открытка сохранена.' : (res?.canceled ? '' : res?.error || 'Не удалось сохранить открытку.'));
+    } catch {
+      setSaveMsg('Не удалось сохранить открытку.');
+    } finally {
+      setSaving(false);
+    }
   }
 
-  // Само листается, когда заполнится полоска сверху (CSS-анимация; пока курсор на карточке, она стоит); на последней карточке и при «меньше анимаций» стоит.
-  const autoplay = !cur.final && !r.empty && !reduceMotion();
+  const motionReduced = reduceMotion();
+  const autoplay = !cur.final && !r.empty && !motionReduced;
 
   useEffect(() => {
+    const priorFocus = document.activeElement;
+    dialogRef.current?.focus();
+    return () => priorFocus?.focus();
+  }, []);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog.contains(document.activeElement)) dialog.focus();
+  }, [cur.key]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
     const onKey = (e) => {
       if (e.key === 'Escape') onClose();
-      else if (e.key === 'ArrowRight' || e.key === ' ') { e.preventDefault(); next(); }
-      else if (e.key === 'ArrowLeft') prev();
+      else if (e.key === 'ArrowRight' || (e.key === ' ' && !e.target.closest('button'))) { e.preventDefault(); next(); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); prev(); }
+      else if (e.key === 'Tab') {
+        const buttons = [...dialog.querySelectorAll('button:not(:disabled)')];
+        const index = buttons.indexOf(document.activeElement);
+        if (index === -1 || (e.shiftKey ? index === 0 : index === buttons.length - 1)) {
+          e.preventDefault();
+          (e.shiftKey ? buttons.at(-1) : buttons[0])?.focus();
+        }
+      }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    dialog.addEventListener('keydown', onKey);
+    return () => dialog.removeEventListener('keydown', onKey);
   }, [next, prev, onClose]);
 
-  function onStageClick(e) {
-    if (e.target.closest('button, canvas, a')) return;
-    const box = e.currentTarget.getBoundingClientRect();
-    if (e.clientX - box.left < box.width * 0.3) prev(); else next();
-  }
-
   return (
-    <div className="yr-overlay" role="dialog" aria-label={`Итоги года ${r.year}`}>
-      <div className="yr-stars" aria-hidden="true" />
-      <button type="button" className="yr-close" onClick={onClose} title="Закрыть (Esc)">✕</button>
-      <div
-        className="yr-stage"
-        onClick={onStageClick}
-      >
-        <div className="yr-progress">
-          {slides.map((s, n) => (
-            <span key={s.key} className={`yr-seg ${n < i ? 'done' : ''} ${n === i ? 'on' : ''}`}>
-              <span className={n === i && autoplay ? 'fill' : ''} style={n === i && autoplay ? { animationDuration: `${SLIDE_MS}ms` } : undefined} onAnimationEnd={n === i && autoplay ? next : undefined} />
-            </span>
-          ))}
+    <div className="yr-overlay" ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label={`Итоги года ${r.year}`}>
+      <div className={`yr-stage${paused ? ' yr-paused' : ''}`} data-slide={cur.key}>
+        <div className="yr-header">
+          <div className="yr-wordmark">Eternal Launcher</div>
+          <div className="yr-progress" aria-hidden="true">
+            {slides.map((s, n) => (
+              <span key={s.key} className={`yr-seg ${n < i ? 'done' : ''} ${n === i ? 'on' : ''}`}>
+                <span className={n === i && autoplay ? 'fill' : ''} style={n === i && autoplay ? { animationDuration: `${SLIDE_MS}ms` } : undefined} onAnimationEnd={n === i && autoplay ? next : undefined} />
+              </span>
+            ))}
+          </div>
+          {!r.empty && !motionReduced && (
+            <button type="button" className="yr-icon-button" disabled={cur.final}
+              onClick={() => setPaused(!paused)} aria-label={paused ? 'Продолжить показ' : 'Приостановить показ'}
+              title={paused ? 'Продолжить показ' : 'Приостановить показ'}>{paused ? '▶' : 'Ⅱ'}</button>
+          )}
+          {!r.empty && <RecapMusic />}
+          <button type="button" className="yr-icon-button" onClick={onClose} aria-label="Закрыть" title="Закрыть (Esc)">×</button>
         </div>
-        <div className="yr-slide" key={cur.key}>{cur.body()}</div>
-        {i > 0 && !cur.final && <div className="yr-hint">← назад · вперёд →</div>}
+        <div className="yr-slide" key={cur.key} tabIndex={-1}>{cur.body()}</div>
+        {!r.empty && <div className="yr-footer">
+          <button type="button" className="yr-button" onClick={prev} disabled={i === 0}>← Назад</button>
+          <span className="yr-position">{i + 1} / {slides.length}</span>
+          <button type="button" className="yr-button yr-button-primary" onClick={cur.final ? onClose : next}>
+            {cur.final ? 'Готово' : i === 0 ? 'Смотреть итоги →' : 'Дальше →'}
+          </button>
+        </div>}
       </div>
     </div>
   );

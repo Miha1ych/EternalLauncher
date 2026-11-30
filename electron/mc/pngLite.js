@@ -43,7 +43,8 @@ function decodePng(buf) {
   if (!channels) throw new Error('Неподдерживаемый тип PNG');
   const bitsPerPixel = channels * depth;
   const bpp = Math.max(1, bitsPerPixel >> 3);
-  if (!width || !height || width > 8192 || height > 8192) throw new Error('Слишком большое или пустое изображение');
+  // 4096x4096 RGBA is 64 MB decoded (plus the same again for the filtered rows): a tiny crafted PNG must not ask for gigabytes.
+  if (!width || !height || width > 4096 || height > 4096) throw new Error('Слишком большое или пустое изображение');
   const stride = Math.ceil((width * bitsPerPixel) / 8);
   const raw = zlib.inflateSync(Buffer.concat(idat), { maxOutputLength: (stride + 1) * height + 4096 });
   if (raw.length < (stride + 1) * height) throw new Error('Повреждённый PNG (мало данных)');

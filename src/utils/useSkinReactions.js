@@ -5,6 +5,7 @@ import {
   Box3, Raycaster, Vector2, Vector3,
 } from 'three';
 import { parseEmote, makeEmoteAnimation } from './emotes.js';
+import { easeInOutSine, idleGestures, jumpTwice, lerp, reactionEnvelope, smoothStep } from './skinMotion.js';
 
 // Эмоции в формате Emotecraft (src/assets/emotes: руки за спиной, пожимает плечами, кивает, мотает головой, руки в стороны). Файлы
 // подгружаются лениво, когда выпадает их очередь, и в основной бандл не входят.
@@ -37,19 +38,57 @@ function snapshotPose(player) {
   return pose;
 }
 
-function resetReactionPose(player) {
-  for (const [part, axis] of REACTION_JOINTS) player.skin[part].rotation[axis] = 0;
+function resetReactionPose(player, keepIdleArms = false) {
+  for (const [part, axis] of REACTION_JOINTS) {
+    if (keepIdleArms && axis === 'z' && part.endsWith('Arm')) continue;
+    player.skin[part].rotation[axis] = 0;
+  }
 }
 
-const lerp = (a, b, t) => a + (b - a) * t;
-// Smooth S-curve — zero velocity at both ends, used for every envelope below
-// so motion eases in and out instead of moving at a constant/blunt rate.
-const easeInOutSine = (t) => -(Math.cos(Math.PI * t) - 1) / 2;
+function clickedSkinPart(raycaster, player) {
+  for (const { object } of raycaster.intersectObject(player, true)) {
+    let part = null;
+    let node = object;
+    while (node !== player && node?.visible) {
+      if (node.parent === player.skin) part = node;
+      node = node.parent;
+    }
+    if (node === player) return part ?? player;
+  }
+  return null;
+}
+
 // A hump that's 0 at t=0 and t=1 and eases smoothly through the middle —
-// the base shape for "rise then return to rest" gestures.
+// used for the panic gesture while the head is in the air.
 const smoothHump = (t) => easeInOutSine(Math.sin(Math.PI * Math.min(Math.max(t, 0), 1)));
 
-export function useSkinReactions(viewerRef, canvasRef, { belly = true } = {}) {
+function captureWaistPose(player) {
+  const { skin, cape } = player;
+  const waistY = (skin.leftLeg.position.y + skin.rightLeg.position.y) / 2;
+  // skinview3d keeps these parts side by side in the scene graph. Move their
+  // pivots together so the shoulders and cape follow the torso around the hips.
+  const parts = [skin.body, skin.head, skin.leftArm, skin.rightArm, cape];
+  const rest = parts.map((part) => ({
+    part,
+    y: part.position.y,
+    z: part.position.z,
+    height: part.position.y - waistY - (part === cape ? skin.position.y : 0),
+  }));
+  return {
+    angle: 0,
+    apply(angle) {
+      const sin = Math.sin(angle);
+      const cos = Math.cos(angle);
+      for (const { part, y, z, height } of rest) {
+        part.position.y = y + height * (cos - 1) - z * sin;
+        part.position.z = z * cos + height * sin;
+      }
+      this.angle = angle;
+    },
+  };
+}
+
+export function useSkinReactions(viewerRef, canvasRef, { belly = true, idleJump = false } = {}) {
   const reactionIdRef = useRef(null);
   const fallingRef = useRef(false);
   const bodyClicksRef = useRef(0);
@@ -57,6 +96,23 @@ export function useSkinReactions(viewerRef, canvasRef, { belly = true } = {}) {
   const headClicksRef = useRef(0);
   const lastHeadClickRef = useRef(0);
   const emoteRef = useRef(null); // the emote that is playing now ({ fn, id }), if any
+  const waistPoseRef = useRef(null);
+  const bodyLiftRef = useRef(null);
+  const legStreakRef = useRef({ count: 0, last: 0 });
+  const ratSceneRef = useRef(null);
+
+    function releaseWaistPose() {
+      waistPoseRef.current?.apply(0);
+      waistPoseRef.current = null;
+    }
+
+    function applyBodyLift(player, height) {
+      if (height === 0 && !bodyLiftRef.current) return;
+      const lift = bodyLiftRef.current ??= { player, restY: player.position.y, height: 0 };
+      lift.player.position.y = lift.restY + height;
+      lift.height = height;
+      if (height === 0) bodyLiftRef.current = null;
+    }
 
     // An emote that is cut short (a poke, another reaction): the parts go back to where they were before it began.
     function cancelEmote() {
@@ -68,9 +124,9 @@ export function useSkinReactions(viewerRef, canvasRef, { belly = true } = {}) {
 
     // Plays one of the Emotecraft emotes once (a looping one goes round twice when it is short), then eases back to rest.
     async function playEmote(name) {
-      const emote = await loadEmote(name).catch(() => null);
       const viewer = viewerRef.current;
-      if (!emote || !viewer || reactionIdRef.current != null || fallingRef.current) return; // something else started while the file loaded
+      const emote = await loadEmote(name).catch(() => null);
+      if (!emote || !viewer || viewer !== viewerRef.current || reactionIdRef.current != null || fallingRef.current || ratSceneRef.current) return;
       const anim = viewer.animation;
       const fn = makeEmoteAnimation(emote, {
         loops: emote.loop && emote.seconds < 4 ? 2 : 1,
@@ -90,47 +146,88 @@ export function useSkinReactions(viewerRef, canvasRef, { belly = true } = {}) {
     // whatever reaction is currently playing instead of snapping to it —
     // the first `blendIn` seconds crossfade from the interrupted pose into
     // the new one.
-    function playReaction(duration, poseFn, blendIn = 0.35) {
+    function playReaction(duration, poseFn, { blendIn = 0.35, bendAtWaist = false, afterPose, onDone } = {}) {
       const viewer = viewerRef.current;
       if (!viewer) return;
       const anim = viewer.animation;
-      cancelEmote();
       const startPose = snapshotPose(viewer.playerObject);
+      cancelEmote();
       if (reactionIdRef.current != null) anim.removeAnimation(reactionIdRef.current);
+      if (bendAtWaist) waistPoseRef.current ??= captureWaistPose(viewer.playerObject);
+      const startBend = waistPoseRef.current?.angle ?? 0;
+      const startLift = bodyLiftRef.current?.height ?? 0;
 
       const id = anim.addAnimation((player, progress) => {
-        const t = Math.min(progress / duration, 1);
-        poseFn(player, t);
-        if (blendIn > 0 && progress < blendIn) {
-          const b = easeInOutSine(progress / blendIn);
-          for (const [part, axis] of REACTION_JOINTS) {
-            const key = `${part}.${axis}`;
-            player.skin[part].rotation[axis] = lerp(startPose[key], player.skin[part].rotation[axis], b);
-          }
-        }
+        // IdleAnimation has already set the arm rolls for this frame. Start
+        // the other joints at rest so an interrupted gesture cannot stick.
+        resetReactionPose(player, true);
         if (progress >= duration) {
-          resetReactionPose(player);
+          releaseWaistPose();
+          applyBodyLift(player, 0);
           anim.removeAnimation(id);
           reactionIdRef.current = null;
+          onDone?.();
+          return;
         }
+        const blend = smoothStep(progress, 0, blendIn);
+        const height = poseFn(player, progress / duration) ?? 0;
+        // If a click cuts a jump short, finish coming down while the new gesture starts.
+        applyBodyLift(player, height + startLift * (1 - smoothStep(progress, 0, 0.24)));
+        if (waistPoseRef.current) {
+          const bend = bendAtWaist ? player.skin.body.rotation.x : 0;
+          waistPoseRef.current.apply(lerp(startBend, bend, blend));
+          if (!bendAtWaist && blend === 1) releaseWaistPose();
+        }
+        if (blend < 1) {
+          for (const [part, axis] of REACTION_JOINTS) {
+            const key = `${part}.${axis}`;
+            player.skin[part].rotation[axis] = lerp(startPose[key], player.skin[part].rotation[axis], blend);
+          }
+        }
+        afterPose?.(player, progress);
       });
       reactionIdRef.current = id;
+    }
+
+    async function startRatScene(viewer) {
+      const request = {};
+      ratSceneRef.current = request;
+      try {
+        const { loadRatSceneModels, makeRatScene, poseRatScene, RAT_SCENE_DURATION } = await import('./skinRatScene.js');
+        const models = await loadRatSceneModels();
+        if (ratSceneRef.current !== request || viewerRef.current !== viewer) return;
+        const baseY = bodyLiftRef.current?.restY ?? viewer.playerObject.position.y;
+        const scene = makeRatScene(viewer, models, baseY);
+        request.dispose = scene.dispose;
+        playReaction(RAT_SCENE_DURATION, poseRatScene, {
+          bendAtWaist: true,
+          blendIn: 0.18,
+          afterPose: scene.frame,
+          onDone: () => {
+            scene.dispose();
+            ratSceneRef.current = null;
+          },
+        });
+      } catch (error) {
+        request.dispose?.();
+        if (ratSceneRef.current === request) ratSceneRef.current = null;
+        console.warn('Не удалось запустить сцену с крысой и котом.', error);
+      }
     }
 
     // Poking the head rattles the whole character instead of a gentle pat —
     // the harder/more often it's poked in a row, the stronger the shake.
     function shakeHead(level = 1) {
-      playReaction(0.75, (player, t) => {
-        const decay = (1 - t) * (1 - t);
-        const a = Math.sin(t * Math.PI * 9);
-        const b = Math.sin(t * Math.PI * 11 + 1);
-        player.skin.head.rotation.y = 0.32 * level * a * decay;
-        player.skin.head.rotation.x = 0.14 * level * b * decay;
-        player.skin.head.rotation.z = 0.12 * level * Math.sin(t * Math.PI * 7 + 2) * decay;
-        player.skin.body.rotation.y = 0.07 * level * a * decay;
-        player.skin.leftArm.rotation.x = 0.12 * level * b * decay;
-        player.skin.rightArm.rotation.x = -0.12 * level * b * decay;
-      }, 0.08);
+      playReaction(0.7, ({ skin }, t) => {
+        const snap = Math.sin(t * Math.PI * 6) * reactionEnvelope(t, 0, 0.08, 0.13);
+        const follow = Math.sin(t * Math.PI * 5) * reactionEnvelope(t, 0.07, 0.2, 0.32);
+        skin.head.rotation.y = 0.27 * level * snap;
+        skin.head.rotation.x = -0.13 * level * reactionEnvelope(t, 0, 0.12, 0.22);
+        skin.head.rotation.z = 0.12 * level * follow;
+        skin.body.rotation.y = 0.065 * level * follow;
+        skin.leftArm.rotation.x = 0.1 * level * follow;
+        skin.rightArm.rotation.x = -0.1 * level * follow;
+      }, { blendIn: 0.06 });
     }
 
     // Tenth poke in a row: the head pops off, flies out of the frame spinning,
@@ -147,6 +244,8 @@ export function useSkinReactions(viewerRef, canvasRef, { belly = true } = {}) {
         reactionIdRef.current = null;
       }
       resetReactionPose(viewer.playerObject);
+      releaseWaistPose();
+      applyBodyLift(viewer.playerObject, 0);
       fallingRef.current = true;
 
       const pos0 = head.position.clone();
@@ -161,13 +260,10 @@ export function useSkinReactions(viewerRef, canvasRef, { belly = true } = {}) {
       };
 
       const id = anim.addAnimation((player, s) => {
-        // Head: brief jolt up, then a spinning arc off to the side.
-        if (s < 0.25) {
-          head.position.set(pos0.x, pos0.y + 3 * Math.sin((Math.PI * s) / 0.25), pos0.z);
-        } else if (s < 1.7) {
-          const t = (s - 0.25) / 1.45;
-          head.visible = true;
-          head.position.set(pos0.x + dir * 90 * t, pos0.y + 34 * t - 30 * t * t + 6, pos0.z);
+        // Start the arc at the neck, then build sideways speed as the head spins clear.
+        if (s < 1.45) {
+          const t = s / 1.45;
+          head.position.set(pos0.x + dir * 90 * t * t, pos0.y + 42 * t - 33 * t * t, pos0.z);
           head.rotation.z = rot0.z + dir * 14 * t;
           head.rotation.x = rot0.x + 5 * t;
         } else if (s < 2.5) {
@@ -184,8 +280,8 @@ export function useSkinReactions(viewerRef, canvasRef, { belly = true } = {}) {
         const env = smoothHump((s - 0.3) / 2.1);
         player.skin.leftArm.rotation.x = -1.8 * env + 0.5 * Math.sin(s * 22) * env;
         player.skin.rightArm.rotation.x = -1.8 * env - 0.5 * Math.sin(s * 22 + 1) * env;
-        player.skin.leftArm.rotation.z = 0.4 * env;
-        player.skin.rightArm.rotation.z = -0.4 * env;
+        player.skin.leftArm.rotation.z += 0.4 * env;
+        player.skin.rightArm.rotation.z -= 0.4 * env;
         player.skin.body.rotation.y = 0.15 * Math.sin(s * 16) * env;
 
         if (s >= TOTAL) {
@@ -193,7 +289,7 @@ export function useSkinReactions(viewerRef, canvasRef, { belly = true } = {}) {
           head.position.copy(pos0);
           head.rotation.copy(rot0);
           head.scale.copy(scale0);
-          resetReactionPose(player);
+          resetReactionPose(player, true);
           anim.removeAnimation(id);
           fallingRef.current = false;
         }
@@ -201,78 +297,24 @@ export function useSkinReactions(viewerRef, canvasRef, { belly = true } = {}) {
     }
 
     function punchBelly() {
-      playReaction(1.2, (player, t) => {
-        const bend = smoothHump(t) * 0.35;
-        player.skin.body.rotation.x = bend;
-        player.skin.head.rotation.x = bend * 0.5;
-        // arms clench inward around the stomach, holding near the peak a beat
-        // longer than the bend itself before smoothly releasing
-        const clutch = Math.pow(Math.sin(Math.PI * Math.min(Math.max(t, 0), 1)), 0.6);
-        player.skin.leftArm.rotation.x = -1.0 * clutch;
-        player.skin.leftArm.rotation.z = -0.7 * clutch;
-        player.skin.rightArm.rotation.x = -1.0 * clutch;
-        player.skin.rightArm.rotation.z = 0.7 * clutch;
-      });
+      playReaction(1.1, ({ skin }, t) => {
+        // The torso takes the impact first. The head and hands follow, then
+        // relax at slightly different times to give the recovery some weight.
+        const bend = 0.43 * reactionEnvelope(t, 0, 0.19, 0.28);
+        const headDip = reactionEnvelope(t, 0.035, 0.26, 0.4);
+        const leftClutch = reactionEnvelope(t, 0.055, 0.32, 0.48);
+        const rightClutch = reactionEnvelope(t, 0.025, 0.26, 0.42);
+        skin.body.rotation.x = bend;
+        skin.head.rotation.x = bend + 0.16 * headDip;
+        skin.head.rotation.z = 0.045 * headDip;
+        skin.leftArm.rotation.x = bend - 0.48 * leftClutch;
+        skin.leftArm.rotation.z = lerp(skin.leftArm.rotation.z, -0.38, leftClutch);
+        skin.rightArm.rotation.x = bend - 0.56 * rightClutch;
+        skin.rightArm.rotation.z = lerp(skin.rightArm.rotation.z, 0.46, rightClutch);
+      }, { blendIn: 0.07, bendAtWaist: true });
     }
 
-    // Periodic idle fidgets — every ~4-8s (when nothing else is playing) the
-    // character absent-mindedly checks themselves over: one arm, one leg,
-    // brushing dust off their clothes, looking around, or waving.
-    function examineArm() {
-      const left = Math.random() < 0.5;
-      const arm = left ? 'leftArm' : 'rightArm';
-      const sign = left ? -1 : 1;
-      playReaction(2.6, (player, t) => {
-        const ease = smoothHump(t);
-        player.skin[arm].rotation.x = -1.3 * ease;
-        player.skin[arm].rotation.z = sign * 0.25 * ease;
-        player.skin.head.rotation.x = 0.35 * ease;
-        player.skin.head.rotation.y = -sign * 0.3 * ease;
-      });
-    }
-
-    function examineLeg() {
-      const left = Math.random() < 0.5;
-      const leg = left ? 'leftLeg' : 'rightLeg';
-      playReaction(2.6, (player, t) => {
-        const ease = smoothHump(t);
-        player.skin.body.rotation.x = 0.22 * ease;
-        player.skin.head.rotation.x = 0.55 * ease;
-        player.skin[leg].rotation.x = -0.3 * ease;
-      });
-    }
-
-    function dustOff() {
-      playReaction(2.0, (player, t) => {
-        const lift = smoothHump(t);
-        const stroke = Math.sin(Math.min(t * 1.3, 1) * Math.PI * 2) * 0.5 + 0.5;
-        player.skin.leftArm.rotation.x = -(0.9 + 0.35 * stroke) * lift;
-        player.skin.rightArm.rotation.x = -(0.9 + 0.35 * stroke) * lift;
-        player.skin.leftArm.rotation.z = -0.35 * lift;
-        player.skin.rightArm.rotation.z = 0.35 * lift;
-        player.skin.head.rotation.x = 0.2 * lift;
-      });
-    }
-
-    function lookAround() {
-      const dir = Math.random() < 0.5 ? 1 : -1;
-      playReaction(2.4, (player, t) => {
-        const env = smoothHump(t);
-        player.skin.head.rotation.y = dir * 0.8 * Math.sin(Math.min(t * 1.2, 1) * Math.PI * 2) * env;
-        player.skin.head.rotation.x = -0.08 * env;
-      });
-    }
-
-    function wave() {
-      playReaction(2.2, (player, t) => {
-        const raise = smoothHump(t);
-        player.skin.rightArm.rotation.x = -2.6 * raise;
-        player.skin.rightArm.rotation.z = (-0.3 + 0.35 * Math.sin(Math.min(t * 1.15, 1) * Math.PI * 6)) * raise;
-        player.skin.head.rotation.y = -0.15 * raise;
-      });
-    }
-
-    // Poked three times in a row: the character loses their balance, falls onto
+    // Poked fifteen times in a row: the character loses their balance, falls onto
     // their side, lies there a moment, then gets back up and shakes it off.
     // Rotates the whole model around its own center (so it stays inside the
     // canvas while lying down) and lowers it so it lands on the same "floor"
@@ -289,6 +331,8 @@ export function useSkinReactions(viewerRef, canvasRef, { belly = true } = {}) {
         reactionIdRef.current = null;
       }
       resetReactionPose(root);
+      releaseWaistPose();
+      applyBodyLift(root, 0);
       fallingRef.current = true;
 
       const pos0 = root.position.clone();
@@ -304,21 +348,15 @@ export function useSkinReactions(viewerRef, canvasRef, { belly = true } = {}) {
       const tiltAt = (s) => {
         if (s < 0.7) return 6 * Math.sin(s * 14) * Math.sin((Math.PI * s) / 0.7); // wobbling
         if (s < 1.2) { const t = (s - 0.7) / 0.5; return 90 * t * t; } // toppling, speeding up
-        if (s < 1.45) return 90 - 5 * Math.sin((Math.PI * (s - 1.2)) / 0.25); // small bounce
-        if (s < 2.7) return 90 + 0.8 * Math.sin((s - 1.45) * 5); // lying
-        if (s < 4.1) return 90 * (1 - easeInOutSine((s - 2.7) / 1.4)); // getting up
-        return 0;
+        if (s < 1.5) return 90 - 5 * smoothHump((s - 1.2) / 0.3); // small bounce
+        return 90 * (1 - smoothStep(s, 2.7, 4.1));
       };
       const armsOutAt = (s) => {
-        if (s < 0.7) return 0;
-        if (s < 1.2) return easeInOutSine((s - 0.7) / 0.5);
-        if (s < 2.7) return 1;
-        if (s < 4.0) return 1 - easeInOutSine((s - 2.7) / 1.3);
-        return 0;
+        return smoothStep(s, 0.58, 1.2) * (1 - smoothStep(s, 2.7, 4.1));
       };
 
       const id = anim.addAnimation((player, progress) => {
-        const s = progress;
+        const s = Math.min(progress, TOTAL);
         const th = (tiltAt(s) * dir * Math.PI) / 180;
 
         player.rotation.z = th;
@@ -329,21 +367,21 @@ export function useSkinReactions(viewerRef, canvasRef, { belly = true } = {}) {
 
         // Limbs: flailing while losing balance, spread out on the ground,
         // pushing off while getting up, then a head shake at the end.
-        const flail = s < 0.7 ? Math.sin(Math.PI * (s / 0.7)) : 0;
+        const flail = smoothHump(s / 0.83);
         const armsOut = armsOutAt(s);
-        const push = s > 2.7 && s < 4.0 ? Math.sin(Math.PI * ((s - 2.7) / 1.3)) : 0;
+        const push = smoothHump((s - 2.7) / 1.4);
         player.skin.leftArm.rotation.x = Math.sin(s * 20) * 1.3 * flail - 0.9 * push;
         player.skin.rightArm.rotation.x = -Math.sin(s * 20) * 1.3 * flail - 0.9 * push;
-        player.skin.leftArm.rotation.z = 0.9 * armsOut + 0.5 * flail;
-        player.skin.rightArm.rotation.z = -0.9 * armsOut - 0.5 * flail;
+        player.skin.leftArm.rotation.z += 0.9 * armsOut + 0.5 * flail;
+        player.skin.rightArm.rotation.z -= 0.9 * armsOut + 0.5 * flail;
         player.skin.leftLeg.rotation.x = 0.35 * push;
         player.skin.rightLeg.rotation.x = -0.35 * push;
-        player.skin.head.rotation.y = s > 4.1 ? 0.45 * Math.sin((s - 4.1) * 22) * (1 - (s - 4.1) / 0.5) : 0;
+        player.skin.head.rotation.y = 0.24 * Math.sin((s - 4.02) * 17) * smoothHump((s - 4.02) / 0.58);
 
         if (progress >= TOTAL) {
           player.rotation.z = 0;
           player.position.copy(pos0);
-          resetReactionPose(player);
+          resetReactionPose(player, true);
           anim.removeAnimation(id);
           fallingRef.current = false;
         }
@@ -353,7 +391,7 @@ export function useSkinReactions(viewerRef, canvasRef, { belly = true } = {}) {
     function handleViewerClick(e) {
       const viewer = viewerRef.current;
       const canvas = canvasRef.current;
-      if (!viewer || !canvas) return;
+      if (!viewer || !canvas || !viewer.playerObject.skin.visible || fallingRef.current || ratSceneRef.current) return;
       const rect = canvas.getBoundingClientRect();
       const mouse = new Vector2(
         ((e.clientX - rect.left) / rect.width) * 2 - 1,
@@ -361,15 +399,25 @@ export function useSkinReactions(viewerRef, canvasRef, { belly = true } = {}) {
       );
       const raycaster = new Raycaster();
       raycaster.setFromCamera(mouse, viewer.camera);
-      if (fallingRef.current) return;
-      if (!raycaster.intersectObject(viewer.playerObject, true).length) return;
-
       const now = performance.now();
       const skin = viewer.playerObject.skin;
+      const part = clickedSkinPart(raycaster, viewer.playerObject);
+      const legs = legStreakRef.current;
+      if (part === skin.leftLeg || part === skin.rightLeg) {
+        legs.count = now - legs.last > 2500 ? 1 : legs.count + 1;
+        legs.last = now;
+        if (legs.count === 3) {
+          legs.count = 0;
+          startRatScene(viewer);
+        }
+        return;
+      }
+      legs.count = 0;
+      if (!part) return;
 
       // Head: rattles the character; ten pokes in a row (each within 2.5s of
       // the previous) and the head comes off.
-      if (raycaster.intersectObject(skin.head, true).length) {
+      if (part === skin.head) {
         const streak = now - lastHeadClickRef.current > 2500 ? 1 : headClicksRef.current + 1;
         lastHeadClickRef.current = now;
         if (streak >= 10) {
@@ -393,21 +441,23 @@ export function useSkinReactions(viewerRef, canvasRef, { belly = true } = {}) {
         return;
       }
       bodyClicksRef.current = bodyStreak;
-      if (belly && raycaster.intersectObject(skin.body, true).length) punchBelly();
+      if (belly && part === skin.body) punchBelly();
     }
 
     useEffect(() => {
       let timeoutId;
-      const fidgets = [examineArm, examineLeg, dustOff, lookAround, wave, ...EMOTE_NAMES.map((n) => () => playEmote(n))];
+      const fidgets = idleGestures.map((gesture) => () => gesture(playReaction));
+      if (idleJump) fidgets.push(() => jumpTwice(playReaction));
+      fidgets.push(...EMOTE_NAMES.map((n) => () => playEmote(n)));
       let last = -1;
       function scheduleNext(first = false) {
         // First one shortly after opening the page, then every ~4-8s.
         const delay = first ? 2000 : 4000 + Math.random() * 4000;
         timeoutId = setTimeout(() => {
-          if (reactionIdRef.current == null && !fallingRef.current) {
+          if (viewerRef.current?.playerObject.skin.visible && reactionIdRef.current == null && !fallingRef.current && !ratSceneRef.current) {
             // Never the same fidget twice in a row.
-            let idx;
-            do { idx = Math.floor(Math.random() * fidgets.length); } while (idx === last);
+            let idx = Math.floor(Math.random() * (last < 0 ? fidgets.length : fidgets.length - 1));
+            if (last >= 0 && idx >= last) idx++;
             last = idx;
             fidgets[idx]();
           }
@@ -415,7 +465,14 @@ export function useSkinReactions(viewerRef, canvasRef, { belly = true } = {}) {
         }, delay);
       }
       scheduleNext(true);
-      return () => { clearTimeout(timeoutId); cancelEmote(); };
+      return () => {
+        clearTimeout(timeoutId);
+        ratSceneRef.current?.dispose?.();
+        ratSceneRef.current = null;
+        cancelEmote();
+        releaseWaistPose();
+        applyBodyLift(viewerRef.current?.playerObject, 0);
+      };
     }, []);
 
   return { handleViewerClick };

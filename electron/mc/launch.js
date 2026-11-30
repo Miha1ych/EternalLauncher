@@ -7,6 +7,7 @@ const fabric = require('./fabric');
 const forge = require('./forge');
 const java = require('./java');
 const { rulesAllow } = require('./rules');
+const { splitJvmArgs } = require('./safe');
 
 function mergeLibraries(baseLibs, overrideLibs) {
   const keyOf = (l) => {
@@ -133,6 +134,10 @@ async function prepareInstance(instance, onProgress, javaPath) {
 
   report('download-assets');
   const assetIndexId = await versions.downloadAssets(vanillaJson, (p) => report('download-assets', p));
+  // 1.6-1.7.2 and older read assets by name from a folder of their own (see versions.reconstructAssets)
+  const gameAssetsDir = await versions.prepareLegacyAssets(assetIndexId, paths.instanceGameDir(instance.id));
+  // Mojang's log4j config (the Log4Shell fix for 1.7-1.16.5): buildArgs points the game at it, so it must be on disk and intact
+  await versions.downloadLoggingConfig(vanillaJson);
 
   report('ready');
 
@@ -146,6 +151,7 @@ async function prepareInstance(instance, onProgress, javaPath) {
     clientJarPath: gameJarPath,
     nativesTarget,
     assetIndexId,
+    gameAssetsDir,
     loaderGameArgs,
     loaderJvmArgs,
   };
@@ -207,7 +213,7 @@ function buildArgs(prepared, instance, account, settings, quickPlay = null) {
     // "${user_properties}" is invalid JSON and crashes Main.main().
     user_properties: '{}',
     profile_properties: '{}',
-    game_assets: paths.assetsDir(),
+    game_assets: prepared.gameAssetsDir || paths.assetsDir(), // the named copy for virtual / map_to_resources indexes
     resolution_width: '854',
     resolution_height: '480',
   };
@@ -227,6 +233,11 @@ function buildArgs(prepared, instance, account, settings, quickPlay = null) {
   // Modern Forge/NeoForge (1.17+) need extra module-path JVM flags from
   // their own profile that vanilla's arguments.jvm knows nothing about.
   jvmArgs = jvmArgs.concat(processArgList(prepared.loaderJvmArgs, repl));
+  // Log4Shell. Mojang's config (logging.client of the vanilla json, downloaded in prepareInstance) is what the official launcher passes;
+  // formatMsgNoLookups is the second lock for log4j 2.10+ and is ignored by every other version.
+  const logging = versions.loggingConfigOf(vanillaJson);
+  if (logging) jvmArgs.push(logging.argument);
+  jvmArgs.push('-Dlog4j2.formatMsgNoLookups=true');
 
   let gameArgs;
   if (vanillaJson.arguments && vanillaJson.arguments.game) {
@@ -256,7 +267,7 @@ function buildArgs(prepared, instance, account, settings, quickPlay = null) {
   const memArgs = [`-Xms${minMem}M`, `-Xmx${maxMem}M`];
   // Global extra args first, then this instance's own — adjusted to the Java that will really run (ZGC flags need care).
   const javaMajor = java.majorOf(java.checkJava(prepared.javaExe).version);
-  const extraArgs = fixGcArgs(`${settings.javaArgs || ''} ${instance.javaArgs || ''}`.split(' ').filter(Boolean), javaMajor);
+  const extraArgs = fixGcArgs([...splitJvmArgs(settings.javaArgs), ...splitJvmArgs(instance.javaArgs)], javaMajor);
 
   return {
     fullArgs: [...memArgs, ...extraArgs, ...jvmArgs, prepared.mainClass, ...gameArgs],
@@ -277,4 +288,6 @@ function launchProcess(javaPath, args, gameDir, onLine, onExit, instanceId = 'ga
     onError: (err) => onLine && onLine(`[launcher] Failed to start Java: ${err.message}\n`),
   });
 }
-module.exports = { prepareInstance, buildArgs, launchProcess, buildClasspath, fixGcArgs };
+module.exports = {
+  prepareInstance, buildArgs, launchProcess, buildClasspath, fixGcArgs, splitJvmArgs,
+};

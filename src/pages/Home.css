@@ -1,0 +1,19 @@
+.app-shell .main-content:has(> .home-library) {
+  padding-bottom: 20px;
+}
+
+.home-library {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+}
+
+.home-library > .empty-state {
+  flex: 1;
+  justify-content: center;
+  padding-block: 24px;
+}
+
+.home-library-footer {
+  margin-top: auto;
+}

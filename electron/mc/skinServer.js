@@ -3,12 +3,11 @@
 // every Eternal player sees the skins of everybody else — on offline-mode servers and in LAN too. Microsoft accounts
 // are not touched (they keep Mojang's own skins).
 const path = require('path');
-const fs = require('fs');
 const crypto = require('crypto');
 const paths = require('./paths');
 const license = require('./license');
 const store = require('../store');
-const { downloadChecked } = require('./horizon');
+const { ensurePinned } = require('./pinnedFile');
 const { app } = require('electron');
 
 // authlib-injector 1.2.8, pinned by SHA-256 (from the project's own artifact site): a swapped file is never run.
@@ -28,28 +27,13 @@ function injectorPath() {
   return path.join(paths.ensureDir(path.join(paths.metaDir(), 'authlib-injector')), `authlib-injector-${INJECTOR.version}.jar`);
 }
 
-function sha256Of(file) {
-  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-}
-
-let pending = null;
 // The agent jar on disk, downloaded and checked on first use.
 async function ensureInjector() {
-  const file = injectorPath();
-  try { if (sha256Of(file) === INJECTOR.sha256) return file; } catch { /* not there yet */ }
-  if (pending) return pending;
-  pending = (async () => {
-    const errors = [];
-    for (const url of INJECTOR.urls) {
-      try {
-        // eslint-disable-next-line no-await-in-loop
-        await downloadChecked(url, file, INJECTOR.sha256);
-        return file;
-      } catch (err) { errors.push(err.message); }
-    }
-    throw new Error(`Не удалось скачать authlib-injector: ${errors.join('; ')}`);
-  })().finally(() => { pending = null; });
-  return pending;
+  try {
+    return await ensurePinned({ file: injectorPath(), sha256: INJECTOR.sha256, urls: INJECTOR.urls });
+  } catch (err) {
+    throw new Error(`Не удалось скачать authlib-injector: ${err.message.split('\n').join('; ')}`);
+  }
 }
 
 // The skin server's own description of itself (GET <api root>), handed to the agent up front: the game then starts without

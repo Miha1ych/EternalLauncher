@@ -28,7 +28,8 @@ function Ridge({ seed, base, amp, rough, fill, cols = 40 }) {
 }
 
 // imageUrl: the player's own picture instead of the night scene.
-export default function HeroScene({ imageUrl }) {
+// overlay: only the stars and the rising sparks, on a transparent layer over something else (the server video on «Мой сервер»).
+export default function HeroScene({ imageUrl, overlay = false }) {
   const stars = useMemo(() => Array.from({ length: 34 }, () => ({
     '--x': `${rnd(2, 98).toFixed(1)}%`, '--y': `${rnd(3, 52).toFixed(1)}%`, '--s': `${Math.random() < 0.18 ? 4 : rnd(2, 3.2).toFixed(1)}px`,
     '--t': `${rnd(2.2, 5).toFixed(2)}s`, '--d': `${(-rnd(0, 5)).toFixed(2)}s`,
@@ -39,6 +40,14 @@ export default function HeroScene({ imageUrl }) {
   })), []);
 
   if (imageUrl) return <div className="hs hs-custom" aria-hidden="true" style={{ backgroundImage: `url("${imageUrl}")` }} />;
+  if (overlay) {
+    return (
+      <div className="hs hs-overlay" aria-hidden="true">
+        {stars.map((s, i) => <i key={i} className="hs-star" style={s} />)}
+        <span className="hs-sparks">{sparks.map((s, i) => <i key={i} style={s} />)}</span>
+      </div>
+    );
+  }
   return (
     <div className="hs" aria-hidden="true">
       <div className="hs-sky" />

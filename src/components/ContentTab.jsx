@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import OptimizeModal from './OptimizeModal.jsx';
+import ModPresetsModal from './ModPresetsModal.jsx';
 import {
   SearchIcon, UploadIcon, DownloadIcon, RefreshIcon, TrashIcon, BoxIcon,
 } from './Icons.jsx';
 
 const KIND_LABEL = { mod: 'Мод', shader: 'Шейдерпак', resourcepack: 'Текстурпак' };
 const KIND_LABEL_PLURAL = { mod: 'моды', shader: 'шейдерпаки', resourcepack: 'текстурпаки' };
+const contentKey = (item) => `${item.kind}:${item.filename}`;
 
 export default function ContentTab({ instance, onFindProjects, onOpenProject, refreshKey }) {
   const [items, setItems] = useState(null);
@@ -20,7 +22,7 @@ export default function ContentTab({ instance, onFindProjects, onOpenProject, re
   const [selected, setSelected] = useState(new Set());
   const [dragging, setDragging] = useState(false);
   const [dropError, setDropError] = useState(null);
-  const [optimizeOpen, setOptimizeOpen] = useState(false);
+  const [presetModal, setPresetModal] = useState(null);
 
   async function load() {
     setError(null);
@@ -31,16 +33,16 @@ export default function ContentTab({ instance, onFindProjects, onOpenProject, re
 
   useEffect(() => { setItems(null); setSelected(new Set()); load(); }, [instance.id, refreshKey]);
 
-  function toggleSelected(filename) {
+  function toggleSelected(key) {
     setSelected((prev) => {
       const next = new Set(prev);
-      if (next.has(filename)) next.delete(filename); else next.add(filename);
+      if (next.has(key)) next.delete(key); else next.add(key);
       return next;
     });
   }
 
   async function bulkAction(action) {
-    const targets = filtered.filter((i) => selected.has(i.filename));
+    const targets = filtered.filter((i) => selected.has(contentKey(i)));
     for (const item of targets) {
       if (action === 'delete') {
         // eslint-disable-next-line no-await-in-loop
@@ -57,26 +59,26 @@ export default function ContentTab({ instance, onFindProjects, onOpenProject, re
     load();
   }
 
-  function markBusy(filename, on) {
+  function markBusy(key, on) {
     setBusy((prev) => {
       const next = new Set(prev);
-      if (on) next.add(filename); else next.delete(filename);
+      if (on) next.add(key); else next.delete(key);
       return next;
     });
   }
 
   async function toggle(item) {
-    markBusy(item.filename, true);
+    markBusy(contentKey(item), true);
     const res = await window.api.content.toggle(instance.id, item.filename, item.kind);
-    markBusy(item.filename, false);
+    markBusy(contentKey(item), false);
     if (res.ok) load();
   }
 
   async function remove(item) {
     if (item.kind !== 'mod' && !confirm(`Удалить «${item.resolved?.title || item.displayName}»?`)) return;
-    markBusy(item.filename, true);
+    markBusy(contentKey(item), true);
     await window.api.content.delete(instance.id, item.filename, item.kind);
-    markBusy(item.filename, false);
+    markBusy(contentKey(item), false);
     load();
   }
 
@@ -99,36 +101,37 @@ export default function ContentTab({ instance, onFindProjects, onOpenProject, re
     e.preventDefault();
     setDragging(false);
     setDropError(null);
-    const filePaths = [...e.dataTransfer.files].map((f) => window.api.files.pathFor(f)).filter(Boolean);
-    if (!filePaths.length) return;
+    // The File objects themselves go to the preload: it takes their paths on disk (the page never passes a path).
+    const dropped = [...e.dataTransfer.files];
+    if (!dropped.length) return;
     // On a specific tab, everything dropped goes into that bucket; on "Всё"
     // each file's kind is auto-detected (.jar -> mod, .zip peeked for a
     // shaders/ folder vs a plain resource pack).
-    const res = await window.api.content.addFilePaths(instance.id, filterKind === 'all' ? null : filterKind, filePaths);
+    const res = await window.api.content.addDropped(instance.id, filterKind === 'all' ? null : filterKind, dropped);
     if (!res.ok) { setDropError(res.error); return; }
     if (res.skipped?.length) setDropError(`Не удалось определить тип файла: ${res.skipped.join(', ')}`);
     if (res.added.length) load();
   }
 
   async function checkUpdate(item) {
-    markBusy(item.filename, true);
+    markBusy(contentKey(item), true);
     const res = await window.api.content.checkUpdate(instance.id, item, instance.mcVersion, instance.loader);
-    markBusy(item.filename, false);
-    if (res.ok) setUpdates((prev) => ({ ...prev, [item.filename]: res.update || false }));
+    markBusy(contentKey(item), false);
+    if (res.ok) setUpdates((prev) => ({ ...prev, [contentKey(item)]: res.update || false }));
   }
 
   async function applyUpdateWith(item, update) {
-    markBusy(item.filename, true);
+    markBusy(contentKey(item), true);
     const res = await window.api.content.applyUpdate(instance.id, item, update);
-    markBusy(item.filename, false);
+    markBusy(contentKey(item), false);
     if (res.ok) {
-      setUpdates((prev) => { const next = { ...prev }; delete next[item.filename]; return next; });
+      setUpdates((prev) => { const next = { ...prev }; delete next[contentKey(item)]; return next; });
     }
     return res.ok;
   }
 
   async function applyUpdate(item) {
-    const update = updates[item.filename];
+    const update = updates[contentKey(item)];
     if (!update) return;
     if (await applyUpdateWith(item, update)) load();
   }
@@ -158,8 +161,8 @@ export default function ContentTab({ instance, onFindProjects, onOpenProject, re
 
   async function applyAllUpdates() {
     const todo = (items || [])
-      .filter((i) => updates[i.filename])
-      .map((i) => ({ item: i, update: updates[i.filename] }));
+      .filter((i) => updates[contentKey(i)])
+      .map((i) => ({ item: i, update: updates[contentKey(i)] }));
     if (!todo.length) return;
     setApplyProgress({ done: 0, total: todo.length, failed: 0 });
     let failed = 0;
@@ -183,7 +186,7 @@ export default function ContentTab({ instance, onFindProjects, onOpenProject, re
     if (!items) return [];
     return items
       .filter((i) => filterKind === 'all' || i.kind === filterKind)
-      .filter((i) => !updatesOnly || updates[i.filename])
+      .filter((i) => !updatesOnly || updates[contentKey(i)])
       .filter((i) => {
         const label = (i.resolved?.title || i.displayName).toLowerCase();
         return label.includes(search.toLowerCase());
@@ -224,8 +227,8 @@ export default function ContentTab({ instance, onFindProjects, onOpenProject, re
         <button className="btn" onClick={() => addFiles(addKind)}>
           <UploadIcon width={16} height={16} /> Добавить файлы
         </button>
-        <button className="btn" onClick={() => setOptimizeOpen(true)} disabled={instance.loader === 'vanilla'} title={instance.loader === 'vanilla' ? 'Нужен загрузчик модов (Fabric, Quilt, Forge или NeoForge)' : 'Установить моды для FPS в один клик'}>
-          Оптимизация
+        <button className="btn" onClick={() => setPresetModal('list')}>
+          Пресеты
         </button>
         <button className="btn btn-primary" onClick={onFindProjects}>
           <SearchIcon width={16} height={16} /> Найти проекты
@@ -294,8 +297,8 @@ export default function ContentTab({ instance, onFindProjects, onOpenProject, re
             <input
               type="checkbox"
               className="content-row-check"
-              checked={selected.size > 0 && filtered.every((i) => selected.has(i.filename))}
-              onChange={(e) => setSelected(e.target.checked ? new Set(filtered.map((i) => i.filename)) : new Set())}
+              checked={selected.size > 0 && filtered.every((i) => selected.has(contentKey(i)))}
+              onChange={(e) => setSelected(e.target.checked ? new Set(filtered.map(contentKey)) : new Set())}
             />
             {selected.size > 0 ? (
               <div style={{ gridColumn: '2 / span 2', display: 'flex', gap: 14, alignItems: 'center' }}>
@@ -313,15 +316,16 @@ export default function ContentTab({ instance, onFindProjects, onOpenProject, re
             <span style={{ textAlign: 'right' }}>{selected.size === 0 && 'Действия'}</span>
           </div>
           {filtered.map((item) => {
-            const update = updates[item.filename];
-            const isBusy = busy.has(item.filename);
+            const key = contentKey(item);
+            const update = updates[key];
+            const isBusy = busy.has(key);
             return (
-              <div className={`content-row ${item.enabled ? '' : 'disabled-row'}`} key={item.filename}>
+              <div className={`content-row ${item.enabled ? '' : 'disabled-row'}`} key={key}>
                 <input
                   type="checkbox"
                   className="content-row-check"
-                  checked={selected.has(item.filename)}
-                  onChange={() => toggleSelected(item.filename)}
+                  checked={selected.has(key)}
+                  onChange={() => toggleSelected(key)}
                 />
                 <div
                   className={`content-row-project ${item.resolved?.projectId && onOpenProject ? 'clickable' : ''}`}
@@ -378,10 +382,20 @@ export default function ContentTab({ instance, onFindProjects, onOpenProject, re
           })}
         </div>
       )}
-      {optimizeOpen && (
+      {presetModal === 'list' && (
+        <ModPresetsModal
+          key={instance.id}
+          instance={instance}
+          items={items}
+          onClose={() => setPresetModal(null)}
+          onOptimize={() => setPresetModal('optimize')}
+          onInstalled={load}
+        />
+      )}
+      {presetModal === 'optimize' && (
         <OptimizeModal
           instance={instance}
-          onClose={() => setOptimizeOpen(false)}
+          onClose={() => setPresetModal('list')}
           onInstalled={load}
         />
       )}

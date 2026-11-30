@@ -6,18 +6,34 @@ const paths = require('./paths');
 const { downloadAll } = require('./download');
 const { safeJoin } = require('./safe');
 
+// The version from `java -version` output. Searched in the whole output, not the first line: with JAVA_TOOL_OPTIONS set the JVM prints
+// "Picked up JAVA_TOOL_OPTIONS: ..." first, and the version was never found.
+function parseJavaVersion(output) {
+  const m = /version "([^"]+)"/.exec(String(output || ''));
+  return m ? m[1] : null;
+}
+
 function checkJava(javaPath) {
   const bin = javaPath && javaPath.trim() ? javaPath.trim() : 'java';
   try {
     // A timeout: this runs on the launcher's main thread, and a path on a dead network drive must not freeze the whole window.
     const result = spawnSync(bin, ['-version'], { encoding: 'utf8', timeout: 6000, windowsHide: true });
     if (result.error) return { ok: false, error: result.error.message };
-    const output = (result.stderr || result.stdout || '').split('\n')[0];
-    const match = output.match(/version "([^"]+)"/);
-    return { ok: true, version: match ? match[1] : output.trim(), raw: output.trim() };
+    const output = `${result.stderr || ''}\n${result.stdout || ''}`;
+    const version = parseJavaVersion(output);
+    const lines = output.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const raw = lines.find((l) => /version "/.test(l)) || lines[0] || '';
+    return { ok: true, version: version || raw, raw };
   } catch (err) {
     return { ok: false, error: err.message };
   }
+}
+
+// May the system Java stand in when Mojang's runtime could not be downloaded? The legacy runtime (Java 8: 1.16.5 and older) needs exactly 8:
+// old Forge/LaunchWrapper casts the system class loader to URLClassLoader and dies on 9+. Newer versions run on any newer Java.
+function systemJavaFits(major, required) {
+  if (!major) return false;
+  return required === 8 ? major === 8 : major >= required;
 }
 
 // "1.8.0_51" -> 8, "17.0.15" -> 17, "25" -> 25
@@ -49,6 +65,7 @@ function runtimeRoot(component) {
 }
 
 function javaBinIn(dir) {
+  if (process.platform === 'darwin') return path.join(dir, 'jre.bundle', 'Contents', 'Home', 'bin', 'java');
   return path.join(dir, 'bin', process.platform === 'win32' ? 'java.exe' : 'java');
 }
 
@@ -116,7 +133,7 @@ async function resolveJava(vanillaJson, customPath, onProgress) {
   } catch (err) {
     const system = checkJava('');
     const major = system.ok ? majorOf(system.version) : null;
-    if (major && major >= required) return 'java';
+    if (systemJavaFits(major, required)) return 'java';
     throw new Error(
       `Не удалось получить Java ${required} для этой версии Minecraft: ${err.message}. `
       + `Проверьте интернет или укажите путь к Java ${required} в Настройках.`,
@@ -178,8 +195,7 @@ function listInstalled(force) {
     if (!version && Date.now() - started < 6000) {
       try {
         const r = spawnSync(bin, ['-version'], { encoding: 'utf8', timeout: 4000, windowsHide: true });
-        const m = /version "([^"]+)"/.exec((r.stderr || r.stdout || '').split('\n')[0]);
-        version = m ? m[1] : null;
+        version = parseJavaVersion(`${r.stderr || ''}\n${r.stdout || ''}`);
       } catch { /* unknown version: still listed */ }
     }
     list.push({ path: bin, version, major: majorOf(version), vendor, source: 'system' });
@@ -216,6 +232,6 @@ function requiredMajor(mcVersion) {
 }
 
 module.exports = {
-  checkJava, resolveJava, majorOf, ensureManagedRuntime, listInstalled, requiredMajor,
+  checkJava, resolveJava, majorOf, ensureManagedRuntime, listInstalled, requiredMajor, parseJavaVersion, systemJavaFits,
   _test: { readRelease, candidateHomes },
 };

@@ -276,7 +276,7 @@ function VersionRow({
         </div>
         <div className="pp-version-actions">
           {platform !== 'technic' && <button className="btn" onClick={toggle}>{open ? 'Скрыть' : 'Изменения'}</button>}
-          <button className={`btn ${selected ? '' : 'btn-primary'}`} onClick={onSelect} disabled={selected}>{selected ? 'Выбрана' : 'Выбрать'}</button>
+          {onSelect && <button className={`btn ${selected ? '' : 'btn-primary'}`} onClick={onSelect} disabled={selected}>{selected ? 'Выбрана' : 'Выбрать'}</button>}
         </div>
       </div>
       {open && (
@@ -292,6 +292,7 @@ function VersionRow({
 
 export default function ProjectPage({
   platform, projectId, type, instances, embedded = false, onBack, onOpenInstance, installs = [], onInstallModpack, onControlInstall,
+  presetAction,
 }) {
   const [info, setInfo] = useState(null);
   const [rawProject, setRawProject] = useState(null);
@@ -322,7 +323,7 @@ export default function ProjectPage({
 
   // Opening a project always starts at the top of the page.
   useLayoutEffect(() => {
-    const page = rootRef.current?.closest('.main-content');
+    const page = rootRef.current?.closest(presetAction ? '.mod-presets' : '.main-content');
     if (page) page.scrollTop = 0;
   }, [projectId, platform]);
 
@@ -373,7 +374,7 @@ export default function ProjectPage({
     }
 
     const api = window.api[platform] || window.api.curseforge;
-    const off = api.onInstallProgress((p) => { if (p.projectId === projectId) setProgress(p); });
+    const off = presetAction ? undefined : api.onInstallProgress((p) => { if (p.projectId === projectId) setProgress(p); });
     return () => { alive = false; off?.(); };
   }, [projectId, platform]);
 
@@ -381,7 +382,7 @@ export default function ProjectPage({
 
   // Pick a sensible default version: the newest one that fits the (only) target instance.
   useEffect(() => {
-    if (!versions || !versions.length || selectedKey) return;
+    if (presetAction || !versions || !versions.length || selectedKey) return;
     // Newest stable release; if the user has a build it fits, prefer that one.
     const stable = versions.filter((v) => v.type === 'release');
     const pool = stable.length ? stable : versions;
@@ -485,7 +486,7 @@ export default function ProjectPage({
   if (error && !info) {
     return (
       <div className={`pp ${embedded ? 'embedded' : ''}`} ref={rootRef}>
-        <div className="pp-top"><button className="icon-btn" onClick={onBack} title="Назад"><ChevronLeft width={20} height={20} /></button></div>
+        {onBack && <div className="pp-top"><button className="icon-btn" onClick={onBack} title="Назад"><ChevronLeft width={20} height={20} /></button></div>}
         <div className="error-text">{error}</div>
         {platform === 'curseforge' && /API|ключ|key/i.test(error) && <div className="hint-text">Нужен CurseForge API-ключ — добавьте его в Настройках.</div>}
       </div>
@@ -494,7 +495,7 @@ export default function ProjectPage({
   if (!info) {
     return (
       <div className={`pp ${embedded ? 'embedded' : ''}`} ref={rootRef}>
-        <div className="pp-top"><button className="icon-btn" onClick={onBack} title="Назад"><ChevronLeft width={20} height={20} /></button></div>
+        {onBack && <div className="pp-top"><button className="icon-btn" onClick={onBack} title="Назад"><ChevronLeft width={20} height={20} /></button></div>}
         <div className="progress-label">Загрузка…</div>
       </div>
     );
@@ -507,7 +508,7 @@ export default function ProjectPage({
   return (
     <div className={`pp ${embedded ? 'embedded' : ''}`} ref={rootRef}>
       <div className="pp-top">
-        <button className="icon-btn" onClick={onBack} title="Назад"><ChevronLeft width={20} height={20} /></button>
+        {onBack && <button className="icon-btn" onClick={onBack} title="Назад"><ChevronLeft width={20} height={20} /></button>}
         <span className="pp-crumb">{TYPE_LABELS[type] || 'Проект'} · {PLATFORM_NAME[platform] || platform}</span>
         {info.webUrl && (
           <button className="btn pp-web" onClick={() => window.api.shell.openExternal(info.webUrl)}>
@@ -569,7 +570,7 @@ export default function ProjectPage({
           )}
 
           {tab === 'versions' && (
-            versions === null ? <div className="progress-label">Загрузка версий…</div> : versions.length === 0 ? (
+            versions === null ? (error ? <div className="error-text">{error}</div> : <div className="progress-label">Загрузка версий…</div>) : versions.length === 0 ? (
               <div className="error-text">У этого проекта нет доступных версий для скачивания.</div>
             ) : (
               <>
@@ -593,7 +594,7 @@ export default function ProjectPage({
                     selected={v.key === selectedKey}
                     fits={embedded && instances?.length === 1 && type !== 'modpack' && fitsInstance(v, instances[0])}
                     protect={[info.title]}
-                    onSelect={() => { setSelectedKey(v.key); setDone(false); setInstallError(null); }}
+                    onSelect={presetAction ? undefined : () => { setSelectedKey(v.key); setDone(false); setInstallError(null); }}
                   />
                 ))}
                 {filteredVersions.length === 0 && <div className="empty-state"><p>Нет версий по этим фильтрам.</p></div>}
@@ -606,7 +607,11 @@ export default function ProjectPage({
         </div>
 
         <aside className="pp-side">
-          <div className="pp-card">
+          {presetAction ? <div className="pp-card">
+            <div className="pp-card-title">Пресет</div>
+            {presetAction}
+            <div className="hint-text">Лаунчер подберёт версию при применении пресета.</div>
+          </div> : <div className="pp-card">
             <div className="pp-card-title">Установка</div>
             {versions === null ? <div className="progress-label">Загрузка версий…</div> : versions.length === 0 ? (
               <div className="error-text">Нет версий для скачивания.</div>
@@ -691,7 +696,7 @@ export default function ProjectPage({
                 </button>
               </>
             )}
-          </div>
+          </div>}
 
           {(info.loaders.length > 0 || info.gameVersions.length > 0 || info.env) && (
           <div className="pp-card">

@@ -20,8 +20,9 @@ const { discardPartialInstall } = require('./installControl');
 const { assertVersionString } = require('./safe');
 
 const fsp = fs.promises;
+// https only. There used to be a plain-http fallback for a flaky https endpoint: whoever sits on the path (public Wi-Fi, a provider)
+// could then hand over another pack, whose zips are unpacked into the game. A failed request is an error, not a reason to go unencrypted.
 const API = 'https://api.technicpack.net';
-const API_PLAIN = 'http://api.technicpack.net'; // the https endpoint is flaky; plain http is the fallback
 const LAUNCHER_BUILD = 999; // the API wants a launcher build number; any recent one works
 const UA = 'EternalLauncher/0.1';
 
@@ -37,12 +38,15 @@ async function getJson(url, timeout = 20000) {
 
 async function api(pathAndQuery) {
   const q = `${pathAndQuery}${pathAndQuery.includes('?') ? '&' : '?'}build=${LAUNCHER_BUILD}`;
-  try {
-    return await getJson(API + q);
-  } catch (err) {
-    if (err.status) throw err; // a real answer (404 etc.) — retrying elsewhere won't change it
-    return getJson(API_PLAIN + q);
-  }
+  return getJson(API + q);
+}
+
+// Addresses a pack author typed (Solder server, the zips): only https, for the same reason as the API above.
+function requireHttps(url, what) {
+  let ok = false;
+  try { ok = new URL(String(url)).protocol === 'https:'; } catch { /* not an address */ }
+  if (!ok) throw new Error(`Technic: ${what} доступен только по незащищенному адресу (${String(url).slice(0, 120)}), такую сборку лаунчер не скачивает`);
+  return String(url);
 }
 
 // Search hits and trending carry only a name and icon; the full record has the
@@ -136,8 +140,11 @@ async function search(query) {
 }
 
 function solderBase(pack) {
-  return pack.solder ? pack.solder.replace(/\/?$/, '/') : null;
+  return pack.solder ? requireHttps(pack.solder, 'сервер сборки (Solder)').replace(/\/?$/, '/') : null;
 }
+
+// Solder gives an md5 for every zip: the file is checked against it (download.js), so a swapped or cut-off zip is not unpacked.
+const md5Of = (m) => (/^[0-9a-f]{32}$/i.test(String(m.md5 || '')) ? String(m.md5).toLowerCase() : undefined);
 
 // Builds newest-first. A plain (non-Solder) pack has exactly one: its zip.
 async function getBuilds(slug) {
@@ -149,7 +156,10 @@ async function getBuilds(slug) {
     if (!builds.length) throw new Error('У этой сборки на Technic нет ни одной версии');
     return { builds, recommended: s.recommended || null, latest: s.latest || null };
   }
-  if (pack.url) return { builds: [pack.version || '1'], recommended: pack.version || '1', latest: pack.version || '1' };
+  if (pack.url) {
+    requireHttps(pack.url, 'файл сборки');
+    return { builds: [pack.version || '1'], recommended: pack.version || '1', latest: pack.version || '1' };
+  }
   throw new Error('Для этой сборки на Technic нет файлов для скачивания');
 }
 
@@ -161,11 +171,14 @@ async function getBuild(slug, build) {
     const b = await getJson(`${base}modpack/${encodeURIComponent(pack.name)}/${encodeURIComponent(build)}?include=mods`, 30000);
     if (b.error) throw new Error(`Technic: ${b.error}`);
     const mods = (b.mods || []).filter((m) => m.url);
+    for (const m of mods) requireHttps(m.url, `файл «${m.name}»`);
     return {
       minecraft: b.minecraft || pack.minecraft || null,
       java: b.java || null,
       memory: Number(b.memory) || 0,
-      mods: mods.map((m) => ({ name: m.name, version: m.version, url: m.url, size: m.filesize || 0 })),
+      mods: mods.map((m) => ({
+        name: m.name, version: m.version, url: m.url, size: m.filesize || 0, md5: md5Of(m),
+      })),
       modCount: mods.length,
       totalBytes: mods.reduce((s, m) => s + (m.filesize || 0), 0),
     };
@@ -174,7 +187,9 @@ async function getBuild(slug, build) {
     minecraft: pack.minecraft || null,
     java: null,
     memory: 0,
-    mods: [{ name: pack.name, version: pack.version || '', url: pack.url, size: 0 }],
+    mods: [{
+      name: pack.name, version: pack.version || '', url: requireHttps(pack.url, 'файл сборки'), size: 0,
+    }],
     modCount: 1,
     totalBytes: 0,
   };
@@ -223,8 +238,10 @@ async function installModpack({
   const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'eternal-technic-'));
 
   try {
+    // No size here: Solder's filesize is typed by the pack author and is sometimes wrong, and download.js now fails a file whose size
+    // differs from the expected one. The md5 is what checks the zip.
     const tasks = info.mods.map((m, i) => ({
-      url: m.url, dest: path.join(tmp, `${i}.zip`), size: m.size || undefined, label: `${m.name} ${m.version}`.trim(),
+      url: m.url, dest: path.join(tmp, `${i}.zip`), md5: m.md5, label: `${m.name} ${m.version}`.trim(),
     }));
     report('download-files', { completed: 0, total: tasks.length });
     await downloadAll(tasks, { concurrency: 6, onProgress: (p) => report('download-files', p), control });

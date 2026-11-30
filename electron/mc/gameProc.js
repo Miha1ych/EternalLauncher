@@ -6,6 +6,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { StringDecoder } = require('string_decoder');
 const { app } = require('electron');
+const { createGameLogFormatter } = require('./gameLog');
 
 const POLL_MS = 250;
 const MAX_CHUNK = 64 * 1024; // как раньше с трубой: большие порции вывода идут в окно кусками, а не одним сообщением
@@ -24,15 +25,24 @@ function logPathFor(instanceId) {
 }
 
 // Читает файл с позиции `from`, отдаёт новые куски текста. Возвращает { flush, stop, position }.
-function tailFile(file, onChunk, from = 0) {
+function tailFile(file, onChunk, from = 0, initialText = '') {
   let pos = from;
-  const decoder = new StringDecoder('utf8');
+  let decoder = new StringDecoder('utf8');
+  const formatter = createGameLogFormatter();
+  const initial = formatter.write(initialText);
+  function emit(text) {
+    if (text) onChunk(text);
+  }
   function read() {
     let fd;
     try {
       fd = fs.openSync(file, 'r');
       const size = fs.fstatSync(fd).size;
-      if (size < pos) pos = 0; // файл начали заново
+      if (size < pos) { // файл начали заново
+        emit(formatter.write(decoder.end()) + formatter.end());
+        decoder = new StringDecoder('utf8');
+        pos = 0;
+      }
       while (pos < size) {
         const len = Math.min(size - pos, MAX_CHUNK);
         const buf = Buffer.alloc(len);
@@ -40,7 +50,7 @@ function tailFile(file, onChunk, from = 0) {
         if (n <= 0) break;
         pos += n;
         const text = decoder.write(buf.subarray(0, n));
-        if (text) onChunk(text);
+        emit(formatter.write(text));
       }
     } catch { /* файла ещё нет или занят — попробуем в следующий раз */ } finally {
       if (fd !== undefined) try { fs.closeSync(fd); } catch { /* ignore */ }
@@ -49,8 +59,12 @@ function tailFile(file, onChunk, from = 0) {
   const timer = setInterval(read, POLL_MS);
   timer.unref?.();
   return {
+    initial,
     flush: read,
-    stop() { clearInterval(timer); },
+    stop() {
+      clearInterval(timer);
+      emit(formatter.write(decoder.end()) + formatter.end());
+    },
     position: () => pos,
   };
 }
@@ -65,7 +79,16 @@ function readTail(file, maxBytes = TAIL_ON_ADOPT) {
       const buf = Buffer.alloc(size - start);
       fs.readSync(fd, buf, 0, buf.length, start);
       let text = buf.toString('utf8');
-      if (start > 0) text = text.slice(text.indexOf('\n') + 1); // начало могло попасть в середину строки
+      if (start > 0) {
+        text = text.slice(text.indexOf('\n') + 1); // начало могло попасть в середину строки
+        // Cut an XML event that started before the retained history.
+        const firstTag = /^[ \t]*<(\/?log4j:Event|log4j:Message|log4j:Throwable)\b/m.exec(text);
+        if (firstTag && firstTag[1] !== 'log4j:Event') {
+          const close = /^[ \t]*<\/log4j:Event>[ \t]*\r?\n/m.exec(text);
+          const open = /^[ \t]*<log4j:Event\b/m.exec(text);
+          if (close && (!open || close.index < open.index)) text = text.slice(close.index + close[0].length);
+        }
+      }
       return { text, size };
     } finally { fs.closeSync(fd); }
   } catch { return { text: '', size: 0 }; }
@@ -87,12 +110,21 @@ function startDetached({
     try { fs.closeSync(fd); } catch { /* ignore */ } // у игры своя копия дескриптора
   }
   const tail = tailFile(logFile, (t) => onLine && onLine(t), 0);
-  child.on('error', (err) => { tail.stop(); onError && onError(err); });
-  child.on('exit', (code, signal) => {
-    tail.stop();
+  let ended = false;
+  const finish = (code, signal) => {
+    if (ended) return;
+    ended = true;
     tail.flush(); // дочитать хвост до анализа падения
+    tail.stop();
     onExit && onExit({ code, signal });
+  };
+  child.on('error', (err) => {
+    onError && onError(err);
+    // Процесс так и не запустился (ENOENT, EACCES: нет pid): 'exit' не придет, а без него не сработают ни уборка, ни анализ «Java не найдена».
+    // Ошибка у живого процесса (не удалось послать сигнал) запуском не кончается.
+    if (child.pid === undefined) finish(-1, null);
   });
+  child.on('exit', (code, signal) => finish(code, signal));
   child.logFile = logFile;
   child.tail = tail;
   return child;

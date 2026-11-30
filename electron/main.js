@@ -17,7 +17,8 @@ require('./mc/netFetch').install();
 // old one instead of starting with an empty library. Must be settled before
 // ./store (electron-store reads userData when it is created) is loaded.
 (function pinUserDataDir() {
-  const base = app.getPath('appData');
+  // ETERNAL_DATA_DIR (development runs only): a throwaway data folder, so tests (test/e2e) never touch the real library.
+  const base = (!app.isPackaged && process.env.ETERNAL_DATA_DIR) || app.getPath('appData');
   const current = path.join(base, 'EternalLauncher');
   const legacy = path.join(base, 'voxel-launcher');
   const hasData = (dir) => fs.existsSync(path.join(dir, 'launcher-config.json'));
@@ -34,13 +35,7 @@ app.setName('Eternal Launcher');
 
 // Errors nobody caught and crashed helper processes go to launcher.log in the data
 // folder (%APPDATA%\EternalLauncher), so a tester can send it along with a bug report.
-function logLine(kind, detail) {
-  try {
-    const file = path.join(app.getPath('userData'), 'launcher.log');
-    try { if (fs.statSync(file).size > 1024 * 1024) fs.renameSync(file, `${file}.old`); } catch { /* no log yet */ }
-    fs.appendFileSync(file, `${new Date().toISOString()} [${kind}] ${detail}\n`);
-  } catch { /* logging must never be the thing that fails */ }
-}
+const { logLine } = require('./mc/launcherLog');
 process.on('uncaughtException', (err) => logLine('uncaughtException', err?.stack || err));
 process.on('unhandledRejection', (reason) => logLine('unhandledRejection', reason?.stack || reason));
 app.on('render-process-gone', (e, wc, details) => logLine('render-process-gone', JSON.stringify(details)));
@@ -275,10 +270,27 @@ function createWindow() {
   // another window or navigate away (a link that slipped through, a dropped file)
   // is refused; real links go through shell:openExternal, which allows web URLs only.
   const isDev = process.env.NODE_ENV === 'development';
-  const ownUrl = isDev ? 'http://localhost:5173' : require('url').pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html')).href;
+  const ownUrl = new URL(isDev ? 'http://localhost:5173/' : require('url').pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html')).href);
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  // Compared as parsed URLs, not as text: "http://localhost:5173.evil.com/" and "file:///.../dist/index.html.evil/x" both start with
+  // the own URL. Dev: the same origin. Packaged: exactly our index.html (file: has no origin to compare; host must be empty too).
+  const isOwnPage = (url) => {
+    let u;
+    try { u = new URL(url); } catch { return false; }
+    if (ownUrl.protocol === 'file:') return u.protocol === 'file:' && u.host === '' && decodeURIComponent(u.pathname).toLowerCase() === decodeURIComponent(ownUrl.pathname).toLowerCase();
+    return u.origin === ownUrl.origin;
+  };
   mainWindow.webContents.on('will-navigate', (e, url) => {
-    if (!url.startsWith(ownUrl)) e.preventDefault();
+    if (!isOwnPage(url)) e.preventDefault();
+  });
+  // file://host/share/x (an <img> in a mod description) makes Windows connect to that host over SMB and offer the Windows login (NTLM
+  // hash) — the page's CSP allows file: images. A file: URL with a host is never ours: refused before it leaves.
+  mainWindow.webContents.session.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, cb) => {
+    let blocked = false;
+    if (details.url.startsWith('file:')) {
+      try { blocked = new URL(details.url).host !== ''; } catch { blocked = true; }
+    }
+    cb({ cancel: blocked });
   });
   // No camera/mic/location/notifications for the page; only "copy text" buttons are allowed.
   const allowed = (permission) => permission === 'clipboard-sanitized-write';

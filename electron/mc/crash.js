@@ -435,11 +435,12 @@ function analyzeCrash({ gameDir, lines, startedAt, exitCode }) {
       title: 'Аварийное завершение Java',
       detail: 'Похоже на сбой на уровне драйвера видеокарты или нативной библиотеки. Обновите драйвер видеокарты, отключите оверлеи (Discord, Steam, программы записи), попробуйте убрать шейдеры и моды, меняющие графику.',
     });
-  } else if (!findings.length && [-1073740791, -1073741819, -1073740940, -1073741571].includes(exitCode)) {
+  } else if (!findings.length && [-1073740791, -1073741819, -1073740940, -1073741571].includes(exitCode | 0)) {
+    // | 0: Windows gives the NTSTATUS unsigned (3221225477), the table holds it signed (-1073741819 = 0xC0000005)
     add({
       id: 'native-exit',
       title: 'Игра упала на системном уровне',
-      detail: `Код выхода ${exitCode} — сбой в драйвере или нативной библиотеке, а не в самой игре. Обновите драйвер видеокарты, отключите оверлеи (Discord, Steam, MSI Afterburner), проверьте, не блокирует ли игру антивирус.`,
+      detail: `Код выхода ${exitCode} (0x${(exitCode >>> 0).toString(16).toUpperCase()}) — сбой в драйвере или нативной библиотеке, а не в самой игре. Обновите драйвер видеокарты, отключите оверлеи (Discord, Steam, MSI Afterburner), проверьте, не блокирует ли игру антивирус.`,
     });
   }
 

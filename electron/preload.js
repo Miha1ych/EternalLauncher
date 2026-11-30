@@ -2,6 +2,21 @@ const {
   contextBridge, ipcRenderer, webUtils, webFrame,
 } = require('electron');
 
+// Files dropped on the window -> their paths on disk. Done HERE, in the preload, from the File objects the page passes: the page itself
+// never hands a path string to the main process (an XSS could name any file, or \\host\share\x to leak the Windows login).
+// getPathForFile gives a path only for a real file the person dropped or picked; a File made by script has none and is skipped.
+function droppedPaths(files) {
+  const out = [];
+  for (const f of Array.from(files || []).slice(0, 500)) {
+    let p = '';
+    // Throws for anything that is not a File (a string the page made up included). No `instanceof File` check: an object that came
+    // through contextBridge is not guaranteed to be an instance of THIS world's File class.
+    try { p = webUtils.getPathForFile(f); } catch { /* not a real file */ }
+    if (p) out.push(p);
+  }
+  return out;
+}
+
 function on(channel, callback) {
   const listener = (e, payload) => callback(payload);
   ipcRenderer.on(channel, listener);
@@ -65,7 +80,9 @@ contextBridge.exposeInMainWorld('api', {
     }),
     remove: (instanceId, kind, file) => ipcRenderer.invoke('horizonMods:remove', { instanceId, kind, file }),
     pickFiles: (instanceId) => ipcRenderer.invoke('horizonMods:pickFiles', { instanceId }),
-    installPaths: (instanceId, filePaths) => ipcRenderer.invoke('horizonMods:installPaths', { instanceId, filePaths }),
+    installGithub: (instanceId, url, modId) => ipcRenderer.invoke('horizonMods:installGithub', { instanceId, url, modId }),
+    // `files`: the File objects of a drop (see droppedPaths)
+    installDropped: (instanceId, files) => ipcRenderer.invoke('horizonMods:installPaths', { instanceId, filePaths: droppedPaths(files) }),
     catalog: (instanceId, force) => ipcRenderer.invoke('horizonMods:catalog', { instanceId, force }),
     installProject: (instanceId, projectId) => ipcRenderer.invoke('horizonMods:installProject', { instanceId, projectId }),
   },
@@ -117,10 +134,11 @@ contextBridge.exposeInMainWorld('api', {
     onImportProgress: (cb) => on('instances:importProgress', cb),
     setIcon: (id) => ipcRenderer.invoke('instances:setIcon', id),
     iconPresets: () => ipcRenderer.invoke('instances:iconPresets'),
-    setIconPreset: (id, presetId) => ipcRenderer.invoke('instances:setIconPreset', { id, presetId }),
+    pickDraftIcon: () => ipcRenderer.invoke('instances:pickDraftIcon'),
+    setIconPreset: (id, presetId, wormId) => ipcRenderer.invoke('instances:setIconPreset', { id, presetId, wormId }),
     setFolder: (id, folderId) => ipcRenderer.invoke('instances:setFolder', { id, folderId }),
     setSection: (id, sectionId) => ipcRenderer.invoke('instances:setSection', { id, sectionId }),
-    mergeIntoFolder: (aId, bId, name) => ipcRenderer.invoke('instances:mergeIntoFolder', { aId, bId, name }),
+    mergeIntoFolder: (aId, bId, name, { iconToken, iconLayers } = {}) => ipcRenderer.invoke('instances:mergeIntoFolder', { aId, bId, name, iconToken, iconLayers }),
     updateInstall: (id, data) => ipcRenderer.invoke('instances:updateInstall', { id, ...data }),
     updateJava: (id, data) => ipcRenderer.invoke('instances:updateJava', { id, ...data }),
     horizonReleases: (force) => ipcRenderer.invoke('horizon:releases', !!force),
@@ -241,12 +259,19 @@ contextBridge.exposeInMainWorld('api', {
     installModpack: (project, version, installId) => ipcRenderer.invoke('technic:installModpack', { project, version, installId }),
     onInstallProgress: (cb) => on('technic:installProgress', cb),
   },
+  modPresets: {
+    list: () => ipcRenderer.invoke('modPresets:list'),
+    save: (preset) => ipcRenderer.invoke('modPresets:save', preset),
+    remove: (id) => ipcRenderer.invoke('modPresets:remove', { id }),
+    preview: (instanceId, presetId, selected) => ipcRenderer.invoke('modPresets:preview', { instanceId, presetId, selected }),
+    apply: (instanceId, token) => ipcRenderer.invoke('modPresets:apply', { instanceId, token }),
+  },
   content: {
     list: (instanceId) => ipcRenderer.invoke('content:list', instanceId),
     toggle: (instanceId, filename, kind) => ipcRenderer.invoke('content:toggle', { instanceId, filename, kind }),
     delete: (instanceId, filename, kind) => ipcRenderer.invoke('content:delete', { instanceId, filename, kind }),
     addFiles: (instanceId, kind) => ipcRenderer.invoke('content:addFiles', { instanceId, kind }),
-    addFilePaths: (instanceId, kind, filePaths) => ipcRenderer.invoke('content:addFilePaths', { instanceId, kind, filePaths }),
+    addDropped: (instanceId, kind, files) => ipcRenderer.invoke('content:addFilePaths', { instanceId, kind, filePaths: droppedPaths(files) }),
     checkUpdate: (instanceId, item, mcVersion, loader) => ipcRenderer.invoke('content:checkUpdate', { instanceId, item, mcVersion, loader }),
     applyUpdate: (instanceId, item, update) => ipcRenderer.invoke('content:applyUpdate', { instanceId, item, update }),
   },
@@ -258,9 +283,7 @@ contextBridge.exposeInMainWorld('api', {
     open: (instanceId, relPath) => ipcRenderer.invoke('files:open', { instanceId, relPath }),
     reveal: (instanceId, relPath) => ipcRenderer.invoke('files:reveal', { instanceId, relPath }),
     addFiles: (instanceId, relPath) => ipcRenderer.invoke('files:addFiles', { instanceId, relPath }),
-    // Electron 32 removed File.path; this is the supported way to get a dropped file's location.
-    pathFor: (file) => webUtils.getPathForFile(file),
-    copyIn: (instanceId, relPath, filePaths) => ipcRenderer.invoke('files:copyIn', { instanceId, relPath, filePaths }),
+    copyInDropped: (instanceId, relPath, files) => ipcRenderer.invoke('files:copyIn', { instanceId, relPath, filePaths: droppedPaths(files) }),
     search: (instanceId, relPath, query) => ipcRenderer.invoke('files:search', { instanceId, relPath, query }),
     createFile: (instanceId, relPath, name) => ipcRenderer.invoke('files:createFile', { instanceId, relPath, name }),
     readText: (instanceId, relPath) => ipcRenderer.invoke('files:readText', { instanceId, relPath }),
@@ -323,12 +346,23 @@ contextBridge.exposeInMainWorld('api', {
   },
   folders: {
     list: () => ipcRenderer.invoke('folders:list'),
-    create: (name) => ipcRenderer.invoke('folders:create', { name }),
+    create: (name, { iconToken, iconLayers } = {}) => ipcRenderer.invoke('folders:create', { name, iconToken, iconLayers }),
     rename: (id, name) => ipcRenderer.invoke('folders:rename', { id, name }),
+    iconPresets: () => ipcRenderer.invoke('folders:iconPresets'),
+    pickDraftIcon: () => ipcRenderer.invoke('folders:pickDraftIcon'),
     setIcon: (id) => ipcRenderer.invoke('folders:setIcon', id),
+    setIconPreset: (id, iconLayers) => ipcRenderer.invoke('folders:setIconPreset', { id, iconLayers }),
     delete: (id) => ipcRenderer.invoke('folders:delete', id),
     setPinned: (id, pinned) => ipcRenderer.invoke('folders:setPinned', { id, pinned }),
     setSection: (id, sectionId) => ipcRenderer.invoke('folders:setSection', { id, sectionId }),
+  },
+  // «Мой сервер» (HardMine DTM): the window only asks to start; what is downloaded and run is fixed in the main process.
+  hardmine: {
+    status: () => ipcRenderer.invoke('hardmine:status'),
+    // { busy, stage: idle|download|starting, completed, total, lastResult: { ok, error, at } | null }; onProgress gets the same on every change
+    state: () => ipcRenderer.invoke('hardmine:state'),
+    play: () => ipcRenderer.invoke('hardmine:play'),
+    onProgress: (cb) => on('hardmine:progress', cb),
   },
   sections: {
     list: () => ipcRenderer.invoke('sections:list'),

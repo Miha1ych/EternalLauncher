@@ -1,6 +1,6 @@
 {
   "name": "EternalLauncher",
-  "version": "0.1.13",
+  "version": "0.1.17",
   "description": "Eternal Launcher — лаунчер Minecraft с Fabric, Forge, NeoForge и Quilt, каталогом модов Modrinth и CurseForge",
   "author": "Eternal Launcher",
   "main": "electron/main.js",
@@ -8,11 +8,21 @@
   "scripts": {
     "dev": "concurrently -k -n VITE,ELECTRON -c blue,green \"vite\" \"wait-on tcp:5173 && cross-env NODE_ENV=development electron .\"",
     "build:renderer": "vite build",
-    "build:agent": "powershell -ExecutionPolicy Bypass -File eternal-agent/build.ps1",
+    "build:agent": "node scripts/build-agent.js",
     "start": "electron .",
-    "dist": "npm run build:renderer && electron-builder"
+    "dist": "npm run build:renderer && electron-builder",
+    "dist:mac": "npm run build:renderer && electron-builder --mac --arm64",
+    "dist:linux": "npm run build:renderer && electron-builder --linux --x64",
+    "update:publish": "node scripts/publish-update.js",
+    "lint": "eslint .",
+    "test": "node --require ./test/setup/electron-stub.js --test \"test/**/*.test.js\" \"test/**/*.test.mjs\"",
+    "test:e2e": "node --test \"test/e2e/*.e2e.js\"",
+    "check": "npm run lint && npm test && npm run build:renderer && npm run test:e2e",
+    "prepare": "node scripts/install-hooks.js",
+    "prepush": "node scripts/prepush-scan.js"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "@fontsource/manrope": "^5.3.0",
     "@fontsource/unbounded": "^5.3.0",
     "@vitejs/plugin-react": "^4.7.0",
@@ -21,7 +31,12 @@
     "dompurify": "^3.4.16",
     "electron": "^44.11.3",
     "electron-builder": "^26.18.0",
+    "eslint": "^9.39.5",
+    "eslint-plugin-react": "^7.37.5",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "globals": "^17.14.0",
     "marked": "^18.0.14",
+    "playwright-core": "^1.65.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "skinview-utils": "^0.7.1",
@@ -32,7 +47,8 @@
   },
   "dependencies": {
     "adm-zip": "^0.6.1",
-    "electron-store": "^8.2.0"
+    "electron-store": "^8.2.0",
+    "yauzl": "3.4.0"
   },
   "build": {
     "appId": "com.eternal.launcher",
@@ -45,9 +61,9 @@
     "files": [
       "dist/**",
       "electron/**",
-      "build/**",
-      "!build/tools/**",
-      "!build/agent/**"
+      "build/icon.ico",
+      "build/icon.png",
+      "build/licenses/**"
     ],
     "extraResources": [
       {
@@ -88,6 +104,17 @@
       "installerIcon": "build/icon.ico",
       "uninstallerIcon": "build/icon.ico",
       "installerHeaderIcon": "build/icon.ico"
+    },
+    "mac": {
+      "target": "dmg",
+      "icon": "build/icon.png",
+      "artifactName": "Eternal-Launcher-${version}-mac-${arch}.${ext}"
+    },
+    "linux": {
+      "target": "AppImage",
+      "icon": "build/icon.png",
+      "category": "Game",
+      "artifactName": "Eternal-Launcher-${version}-linux-${arch}.${ext}"
     },
     "electronFuses": {
       "runAsNode": false,

@@ -11,6 +11,7 @@ const STAGE_LABELS = {
   'extract-natives': 'Распаковка нативных библиотек…',
   'download-assets': 'Загрузка ресурсов…',
   'horizon-check': 'Проверка новой сборки Horizon…',
+  'horizon-native': 'Сборка нативных модов Horizon…',
   'horizon-build': 'Загрузка Horizon, МБ',
   'horizon-unpack': 'Распаковка Horizon…',
   'horizon-resources': 'Проверка ресурсов Horizon…',

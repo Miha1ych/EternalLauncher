@@ -58,7 +58,7 @@ async function installFromMrpackZip(zip, onProgress, control, existingId) {
   const report = (stage, extra) => onProgress && onProgress({ stage, ...extra });
   const indexEntry = zip.getEntry('modrinth.index.json');
   if (!indexEntry) throw new Error('Некорректный .mrpack: нет modrinth.index.json');
-  const index = JSON.parse(zip.readAsText(indexEntry));
+  const index = JSON.parse(await zip.readAsText(indexEntry));
 
   const { loader, loaderVersion } = loaderFromDependencies(index.dependencies || {});
   const mcVersion = (index.dependencies || {}).minecraft;
@@ -154,15 +154,24 @@ async function installModpack({ project, version, onProgress, control }) {
   };
 }
 
-// Is there a newer version of this modpack itself (not its individual mods)?
-// Picks the newest release by publish date; returns null if that's already
-// what's installed, or that can't be determined.
-async function checkPackUpdate(projectId, currentVersionId) {
+// Which pack version is an update for the installed one: the newest RELEASE (version_type 'release'; betas and alphas are not offered)
+// for the same Minecraft, published after the installed one. It used to be the newest version of any kind, so an update could be a beta
+// or a pack for another game version. mcVersion: the instance's Minecraft; without it, the game versions of the installed version.
+// -> version or null.
+function pickPackUpdate(versions, currentVersionId, mcVersion) {
+  const current = versions.find((v) => v.id === currentVersionId);
+  const games = mcVersion ? [String(mcVersion)] : ((current && current.game_versions) || []);
+  const candidates = versions.filter((v) => v.version_type === 'release'
+    && (!games.length || (v.game_versions || []).some((g) => games.includes(g)))
+    && (!current || new Date(v.date_published) > new Date(current.date_published)));
+  const latest = candidates.sort((a, b) => new Date(b.date_published) - new Date(a.date_published))[0];
+  return latest && latest.id !== currentVersionId ? latest : null;
+}
+
+// Is there a newer version of this modpack itself (not its individual mods)? opts.mcVersion: see pickPackUpdate.
+async function checkPackUpdate(projectId, currentVersionId, { mcVersion } = {}) {
   const versions = await getProjectVersions(projectId);
-  if (!versions.length) return null;
-  const latest = [...versions].sort((a, b) => new Date(b.date_published) - new Date(a.date_published))[0];
-  if (!latest || latest.id === currentVersionId) return null;
-  return latest;
+  return pickPackUpdate(versions || [], currentVersionId, mcVersion);
 }
 
 // Re-installs a modpack instance in place to a different (usually newer)
@@ -200,13 +209,11 @@ async function updatePack({
 // (drag-in / "Импортировать" — no Modrinth project/version metadata to
 // draw a name or icon from, so those fall back to the pack's own name and
 // no icon respectively).
-async function importLocalMrpack(filePath, onProgress, control, preloaded) {
+async function importLocalMrpack(filePath, onProgress, control, zip) {
   let result;
   try {
-    // Read asynchronously: `new AdmZip(path)` does a synchronous read of the
-    // whole archive, which for a big pack stalls the app before it even starts.
-    const zip = preloaded || new AdmZip(await fs.promises.readFile(filePath));
     result = await installFromMrpackZip(zip, onProgress, control);
+    await control?.gate();
   } catch (err) {
     // Cancelled or failed (bad pack, no network…): don't leave a half-built folder behind.
     await discardPartialInstall(control?.instanceId);
@@ -244,5 +251,5 @@ async function installModFile({ instanceId, file, kind = 'mod' }) {
 }
 
 module.exports = {
-  getProject, getProjectVersions, installModpack, importLocalMrpack, installModFile, checkPackUpdate, updatePack, isModrinthCdnUrl,
+  getProject, getProjectVersions, installModpack, importLocalMrpack, installModFile, checkPackUpdate, pickPackUpdate, updatePack, isModrinthCdnUrl,
 };

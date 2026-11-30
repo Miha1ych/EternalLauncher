@@ -1,5 +1,5 @@
 // Состояние Премиума (подписка на сайте): активна ли, до какого числа, палитра цветов ника и выбранный цвет.
-// Одно общее на всё окно: кнопка Premium, окно «Что даёт Премиум», имя на главном экране и плащи читают его отсюда.
+// Страница «Премиум», имена игроков и плащи читают одно состояние подписки.
 import { useEffect, useState } from 'react';
 
 let state = {
@@ -7,11 +7,14 @@ let state = {
 };
 const subs = new Set();
 let inflight = null;
+let gen = 0; // растет при смене аккаунта: ответ, запрошенный для прежнего аккаунта, выбрасывается
 const emit = () => subs.forEach((fn) => fn(state));
 const set = (patch) => { state = { ...state, ...patch }; emit(); };
 
 // Another site account signed in (or the first one): what was read for the previous one (nick, colour, subscription) must not stay.
 export function resetPremium() {
+  gen += 1;
+  inflight = null;
   state = { ...state, loaded: false, ok: false, active: false, expiresAt: null, nickColor: null, nick: null, error: null };
   emit();
   return refreshPremium();
@@ -19,12 +22,15 @@ export function resetPremium() {
 
 export function refreshPremium() {
   if (inflight) return inflight;
-  inflight = window.api.premium.status().then((r) => {
+  const myGen = gen;
+  const p = window.api.premium.status().then((r) => {
+    if (myGen !== gen) return;
     if (r?.ok) set({ loaded: true, ok: true, error: null, signedIn: r.signedIn !== false, active: r.active, expiresAt: r.expiresAt, nickColor: r.nickColor, nick: r.nick || null, colors: r.colors });
     else set({ loaded: true, ok: false, error: r?.error || 'Не удалось получить статус подписки' });
-  }).catch((e) => set({ loaded: true, ok: false, error: e.message }))
-    .finally(() => { inflight = null; });
-  return inflight;
+  }).catch((e) => { if (myGen === gen) set({ loaded: true, ok: false, error: e.message }); })
+    .finally(() => { if (inflight === p) inflight = null; });
+  inflight = p;
+  return p;
 }
 
 // Человек активировал ключ на сайте и вернулся в лаунчер — подписка подхватывается сама (не чаще раза в 20 секунд).
@@ -53,17 +59,6 @@ export function usePremium() {
     return () => { subs.delete(setSnap); };
   }, []);
   return snap;
-}
-
-// Окно «Что даёт Премиум» одно на всё приложение: любая кнопка просто просит его открыть.
-let modalOpen = false;
-const modalSubs = new Set();
-export function openPremium() { modalOpen = true; modalSubs.forEach((fn) => fn(true)); refreshPremium(); }
-export function closePremium() { modalOpen = false; modalSubs.forEach((fn) => fn(false)); }
-export function usePremiumModal() {
-  const [open, setOpen] = useState(modalOpen);
-  useEffect(() => { modalSubs.add(setOpen); setOpen(modalOpen); return () => { modalSubs.delete(setOpen); }; }, []);
-  return open;
 }
 
 // CSS для текста ником: градиент по буквам (или один цвет). Цвета приходят из лаунчера уже проверенными (#RRGGBB).

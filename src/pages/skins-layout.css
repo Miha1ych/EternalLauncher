@@ -1,0 +1,65 @@
+.skins-page {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.skins-page > :not(.skins-layout) { flex: none; }
+
+.skins-layout {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, min(32%, 600px)) minmax(0, 1fr);
+  gap: 24px;
+}
+
+.skins-viewer-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  min-height: 0;
+}
+
+.skins-viewer-stage {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: grid;
+  place-items: center;
+  container-type: size;
+}
+
+.skins-viewer-model {
+  position: relative;
+  width: min(100cqw, calc(100cqh * 600 / 760), 600px);
+  aspect-ratio: 600 / 760;
+}
+
+/* SkinViewer задаёт размеры canvas в inline-стилях. Вёрстка вписывает его в доступную область. */
+.skins-viewer-model > canvas:first-child {
+  display: block;
+  width: 100% !important;
+  height: auto !important;
+  cursor: pointer;
+}
+
+.skins-viewer-model > canvas.skins-hearts {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.skins-library { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.skins-library > .content-toolbar { flex: none; }
+.skins-library-list {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 2px 3px;
+}
+.skins-library-list:focus-visible { outline-offset: -2px; }

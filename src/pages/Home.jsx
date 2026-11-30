@@ -3,13 +3,15 @@ import InstanceTile from '../components/InstanceTile.jsx';
 import FolderTile from '../components/FolderTile.jsx';
 import DownloadTile from '../components/DownloadTile.jsx';
 import CreateInstanceModal from '../components/CreateInstanceModal.jsx';
-import MergeIntoFolderModal from '../components/MergeIntoFolderModal.jsx';
+import CreateFolderModal from '../components/CreateFolderModal.jsx';
 import ImportPackButton from '../components/ImportPackButton.jsx';
 import RecapBanner from '../components/RecapBanner.jsx';
+import MyServerBanner from '../components/MyServerBanner.jsx';
 import {
   PlusIcon, SearchIcon, PlayIcon, GlobeIcon, ServerIcon, MoreVerticalIcon, BoxIcon, TrashIcon,
 } from '../components/Icons.jsx';
 import { formatRelativeDate } from '../api/modrinth.js';
+import './Home.css';
 
 function cap(s) {
   return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
@@ -106,7 +108,7 @@ function RecentPlayRow({ item, kind, onPlay, onOpenInstance, onDismiss }) {
 export default function Home({
   instances, onOpenInstance, onInstanceCreated, onInstanceUpdated, onInstanceDeleted,
   settings, runningIds, preparingIds, crashedIds, launchProgress, onPlayInstance, onStopInstance,
-  installs, onDismissInstall, onControlInstall, onOpenLibraryFolder, onImportPackFile, onImportInstance, onOpenRecap,
+  installs, onDismissInstall, onControlInstall, onOpenLibraryFolder, onImportPackFile, onImportInstance, onOpenRecap, onOpenMyServer,
 }) {
   const [query, setQuery] = useState('');
   const [showCreate, setShowCreate] = useState(false);
@@ -199,7 +201,7 @@ export default function Home({
   const hasRecentPlay = showRecent && ((recentWorlds && recentWorlds.length > 0) || (recentServers && recentServers.length > 0));
 
   return (
-    <div>
+    <div className="home-library">
       <RecapBanner onOpen={onOpenRecap} />
       {hasRecentPlay && (
         <>
@@ -311,6 +313,12 @@ export default function Home({
         </>
       )}
 
+      {onOpenMyServer && (
+        <div className="home-library-footer">
+          <MyServerBanner onOpen={onOpenMyServer} />
+        </div>
+      )}
+
       {showCreate && (
         <CreateInstanceModal
           onClose={() => setShowCreate(false)}
@@ -322,11 +330,11 @@ export default function Home({
       )}
 
       {mergePair && (
-        <MergeIntoFolderModal
+        <CreateFolderModal
           instanceA={mergePair[0]}
           instanceB={mergePair[1]}
           onClose={() => setMergePair(null)}
-          onMerged={handleMerged}
+          onCreated={handleMerged}
         />
       )}
     </div>

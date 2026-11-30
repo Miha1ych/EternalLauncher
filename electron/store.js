@@ -23,6 +23,7 @@ const store = openStore({
   name: 'launcher-config',
   defaults: {
     instances: [],
+    modPresets: [],
     folders: [],
     // Multiple Microsoft and offline accounts can be signed in at once;
     // activeAccountId picks which one instances launch with. `account`

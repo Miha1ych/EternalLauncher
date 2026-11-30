@@ -7,14 +7,15 @@
 //   • текстуры коробок вырезаны из самого скина по раскладкам мода (из файла игрока), второй слой («куртка») — на 5 % крупнее и на 0.24 px
 //     вперёд; сторона south не рисуется; квадраты с нулевой раскладкой пропускаются;
 //   • физика (если включена): пружинная модель BreastPhysics — вертикаль, горизонталь и поворот, 20 тиков в секунду, свои для каждой
-//     груди (при «единой груди» одна на обе), с теми же коэффициентами; вход — движение тела по вертикали (в игре это шаги, прыжки,
-//     повороты и взмахи руки; здесь только прыжок, см. jump()) и дыхание: лёгкое покачивание на 0..0.9°.
+//     груди (при «единой груди» одна на обе). На страницах вход берётся из анимации тела и рук, а в настройках — из тестового прыжка.
+//     Дыхание даёт лёгкое покачивание на 0..0.9°.
 //   const ctrl = attachBreasts(viewer, { onHeight });  ctrl.update(settings | null);  ctrl.jump();  ...  ctrl.dispose();
 // settings — как отдаёт electron/mc/genderMod.js (+ uv: раскладки из файла игрока, если есть); null или gender === 'male' — груди нет.
 // onHeight(блоки) вызывается каждый кадр, пока идёт прыжок (высота над землёй в блоках, 1 блок = 16 px), и 0 в конце.
 import {
   BufferAttribute, BufferGeometry, Group, Mesh, Quaternion, Vector3,
 } from 'three';
+import { createGenderPreviewMotion } from './genderPreviewMotion.js';
 
 const r = (x1, y1, x2, y2) => ({ x1, y1, x2, y2 });
 // Раскладки мода по умолчанию (как в файле, который мод пишет сам)
@@ -85,7 +86,7 @@ class Physics {
   }
 
   // c: { bust, bounce, floppy, uniboob }; motionY — how far the body moved up this tick (blocks), vy — its vertical speed (blocks/tick)
-  tick(c, motionY, vy) {
+  tick(c, motionY, vy, movement) {
     this.prePositionY = this.positionY; this.prePositionX = this.positionX; this.preBounceRotation = this.bounceRotation; this.preBreastSize = this.breastSize;
     const target = c.bust;
     const weight = target * 1.25;
@@ -96,9 +97,16 @@ class Physics {
     // tickMovement: which side the breast leans to when the player jumps, then the targets of the three springs
     if ((this.lastV <= 0 && vy > 0) || (this.lastV < 0 && vy === 0)) this.randomB = Math.random() < 0.5 ? -1 : 1;
     this.lastV = vy;
-    this.targetBounceY = motionY * intensity + weight;
-    this.targetRotVel = motionY * intensity * this.randomB; // (no turning of the body here)
-    this.targetBounceX = 0;
+    // The game uses body yaw and swing ticks. In the launcher the animated
+    // joints supply the turn and swing strength, including during interruptions.
+    const turn = (movement?.turn ?? 0) / (15 * DEG);
+    const lateral = movement?.x ?? 0;
+    const leftSwing = movement?.leftSwing ?? 0;
+    const rightSwing = movement?.rightSwing ?? 0;
+    const swing = leftSwing - rightSwing;
+    this.targetBounceY = (motionY + 0.25 * Math.max(leftSwing, rightSwing)) * intensity + weight;
+    this.targetRotVel = (turn + motionY * this.randomB + 0.2 * swing) * intensity;
+    this.targetBounceX = (lateral - turn / 10 + 0.325 * swing) * intensity;
 
     // finishTick
     const percent = c.floppy;
@@ -125,7 +133,9 @@ class Physics {
 }
 
 export function attachBreasts(viewer, { onHeight } = {}) {
-  const skin = viewer.playerObject.skin;
+  const player = viewer.playerObject;
+  const { skin } = player;
+  const motion = onHeight ? null : createGenderPreviewMotion(player);
   // The mod works in Minecraft's model frame (origin: top of the torso, y down, front towards −z); skinview3d has the origin in the middle of the
   // torso with y up and the front towards +z: the same frame turned by 180° around X, shifted by half the torso height.
   const frame = new Group();
@@ -136,12 +146,20 @@ export function attachBreasts(viewer, { onHeight } = {}) {
 
   let settings = null;
   let sides = []; // [{ left, sign, side, pivot, back, tilt, physics }]
-  let anim = null; // { id, target } the animation the per-frame callback is registered in
   let derived = null; // numbers computed from the settings (see rebuild)
   const geos = [];
   // the vertical motion of the body: a jump is simulated with the speeds of the game (0.42 blocks/tick up, gravity 0.08, drag 0.98)
   let jumpV = 0; let jumpY = 0; let prevJumpY = 0; let jumping = false;
-  let acc = 0; let last = performance.now(); const t0 = last;
+  let acc = 0; let last = null; const t0 = performance.now();
+  const q = new Quaternion(); const qx = new Quaternion();
+  const render = viewer.render;
+  // A regular addAnimation callback can run before the current reaction.
+  // SkinViewer calls render() after all animations, just before drawing.
+  function renderWithPhysics(...args) {
+    frameTick();
+    return render.apply(this, args);
+  }
+  viewer.render = renderWithPhysics;
 
   function clear() {
     for (const s of sides) frame.remove(s.side);
@@ -158,7 +176,7 @@ export function attachBreasts(viewer, { onHeight } = {}) {
   function rebuild() {
     clear();
     const s = settings;
-    if (!s || s.gender === 'male') { frame.visible = false; derived = null; return; }
+    if (s?.gender !== 'female' && s?.gender !== 'other') { frame.visible = false; derived = null; return; }
     const bSize = clamp(num(s.bust_size, 0.6), 0, 1);
     let size = Math.min(bSize * 1.5, 0.7);
     if (bSize > 0.7) size = bSize;
@@ -201,20 +219,19 @@ export function attachBreasts(viewer, { onHeight } = {}) {
       frame.add(side);
       sides.push({ left, sign, side, pivot, back, tilt, physics: new Physics(bSize) });
     }
-    acc = 0;
     // warm up: the springs settle into the pose of a standing player, as they have in the game by the time one looks
     if (derived.physics) for (let i = 0; i < 120; i += 1) stepPhysics(0, 0);
     pose(1);
   }
 
-  function stepPhysics(motionY, vy) {
+  function stepPhysics(motionY, vy, movement) {
     const cfg = physicsCfg();
-    sides[0].physics.tick(cfg, motionY, vy);
+    sides[0].physics.tick(cfg, motionY, vy, movement);
     if (derived.uni) { // one breast's numbers are used for both
       const a = sides[0].physics; const b = sides[1].physics;
       Object.assign(b, a);
     } else {
-      sides[1].physics.tick(cfg, motionY, vy);
+      sides[1].physics.tick(cfg, motionY, vy, movement);
     }
   }
 
@@ -224,7 +241,6 @@ export function attachBreasts(viewer, { onHeight } = {}) {
     const d = derived;
     const ticks = ((performance.now() - t0) / 1000) * 20;
     const breath = -Math.cos(ticks * 0.09) * 0.45 + 0.45; // degrees, as in the mod
-    const q = new Quaternion(); const qx = new Quaternion();
     for (const s of sides) {
       const p = s.physics;
       const posX = d.physics ? lerp(p.prePositionX, p.positionX, alpha) : 0;
@@ -244,12 +260,18 @@ export function attachBreasts(viewer, { onHeight } = {}) {
     }
   }
 
-  // Once per frame: the game ticks of the physics (20 a second), the jump of the body, then the pose of the breasts
+  // Once per frame: sample the completed character pose and advance the springs at 20 Hz.
   function frameTick() {
     if (!derived || !sides.length) return;
     const now = performance.now();
-    acc += Math.min(0.25, (now - last) / 1000) * 20; // ticks (a long pause, e.g. a hidden window, does not make a burst)
+    const elapsed = last === null ? 0 : (now - last) / 1000;
+    const resetMotion = last === null || elapsed > 0.25;
     last = now;
+    if (derived.physics) motion?.sample(resetMotion);
+    // Rebase after a hidden window instead of treating the skipped animation as an impact.
+    const frameTicks = motion && resetMotion ? 0 : Math.min(0.25, elapsed) * 20;
+    if (motion && resetMotion) acc = 0;
+    acc += frameTicks;
     while (acc >= 1) {
       acc -= 1;
       prevJumpY = jumpY;
@@ -265,34 +287,37 @@ export function attachBreasts(viewer, { onHeight } = {}) {
         jumpY = nextY;
         vy = jumpV;
       }
-      if (derived.physics) stepPhysics(motionY, vy);
+      if (derived.physics) {
+        const movement = motion?.atTick(1 - acc / frameTicks);
+        stepPhysics(movement?.y ?? motionY, movement?.y ?? vy, movement);
+      }
     }
     // the height between two game ticks is interpolated, like the pose of the breasts: the picture moves at the frame rate, not at 20 steps a second
     if (onHeight) onHeight(jumping || jumpY !== 0 || prevJumpY !== 0 ? lerp(prevJumpY, jumpY, acc) : 0);
     pose(acc);
   }
 
-  function start() {
-    if (anim || !viewer.animation) return; // the pages set an idle animation right after creating the viewer; update() tries again
-    anim = { target: viewer.animation, id: viewer.animation.addAnimation(frameTick) };
-  }
-
   return {
     update(next) {
       settings = next || null;
+      last = null;
+      acc = 0;
       rebuild();
-      start();
+      if (!derived && onHeight) {
+        jumping = false;
+        jumpV = jumpY = prevJumpY = 0;
+        onHeight(0);
+      }
     },
     // One jump (the push-off of a player: 0.42 blocks up, then the fall); the physics of the breasts follows it
     jump() {
-      if (jumping) return;
+      if (!onHeight || !derived || jumping) return;
       jumping = true;
       jumpV = 0.42;
       jumpY = 0;
     },
     dispose() {
-      try { if (anim) anim.target.removeAnimation(anim.id); } catch { /* the animation is gone with the viewer */ }
-      anim = null;
+      if (viewer.render === renderWithPhysics) viewer.render = render;
       clear();
       skin.body.remove(frame);
     },

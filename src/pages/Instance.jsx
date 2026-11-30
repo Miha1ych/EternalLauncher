@@ -19,6 +19,11 @@ import { formatDuration, formatRelativeDate } from '../api/modrinth.js';
 import { formatBytes } from '../utils/formatBytes.js';
 import { stageLabel, stagePercent } from '../utils/launchStages.js';
 import { useOrder } from '../utils/useOrder.js';
+import {
+  createLogBuffer, pushLog, mergeInitialLog, resetLog, logSnapshot,
+} from '../utils/logBuffer.js';
+
+const LOG_FLUSH_MS = 150; // как часто накопленные строки журнала попадают на экран
 
 const TABS = [
   { id: 'content', label: 'Контент' },
@@ -85,7 +90,12 @@ export default function Instance({
 }) {
   const [status, setStatus] = useState('idle');
   const [progress, setProgress] = useState(null);
-  const [logLines, setLogLines] = useState([]);
+  // Журнал: строки копятся в буфере (ref) и попадают в состояние раз в LOG_FLUSH_MS — иначе каждая строка stdout
+  // перерисовывала бы всю страницу и пересчитывала весь текст.
+  const logBufRef = useRef(null);
+  if (!logBufRef.current) logBufRef.current = createLogBuffer();
+  const logDirtyRef = useRef(false);
+  const [logSnap, setLogSnap] = useState({ text: '', base: 0 });
   const [error, setError] = useState(null);
   const [tab, setTab] = useState(TAB_IDS.includes(initialTab) ? initialTab : 'content');
   const { order: tabOrder, itemProps: tabProps } = useOrder('instanceTabOrder', TAB_IDS); // draggable tab buttons
@@ -137,7 +147,7 @@ export default function Instance({
 
   useEffect(() => {
     setStatus(isRunning ? 'running' : 'idle');
-    setLogLines([]);
+    clearLog();
     setError(null);
     setProgress(null);
     setTab(TAB_IDS.includes(initialTab) ? initialTab : 'content');
@@ -149,10 +159,20 @@ export default function Instance({
   useEffect(() => {
     let cancelled = false;
     window.api.instances.getLiveLog(instance.id).then((lines) => {
-      if (!cancelled && Array.isArray(lines) && lines.length) setLogLines(lines);
+      // строки, пришедшие, пока шел этот запрос, уже лежат в буфере: склеиваем, а не затираем
+      if (!cancelled && Array.isArray(lines) && lines.length) { mergeInitialLog(logBufRef.current, lines); logDirtyRef.current = true; }
     }).catch(() => {});
     return () => { cancelled = true; };
   }, [instance.id]);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (!logDirtyRef.current) return;
+      logDirtyRef.current = false;
+      setLogSnap(logSnapshot(logBufRef.current));
+    }, LOG_FLUSH_MS);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     const offProgress = window.api.instances.onProgress((p) => {
@@ -165,7 +185,8 @@ export default function Instance({
     });
     const offLog = window.api.instances.onLog((p) => {
       if (p.instanceId !== instance.id) return;
-      setLogLines((prev) => [...prev.slice(-2000), p.line]);
+      pushLog(logBufRef.current, [p.line]);
+      logDirtyRef.current = true;
     });
     const offExit = window.api.instances.onExit((p) => {
       if (p.instanceId !== instance.id) return;
@@ -174,20 +195,36 @@ export default function Instance({
       const message = p.signal === 'stopped' ? 'Остановлено пользователем'
         : p.signal === 'stale' ? 'Игра уже была закрыта'
         : `Процесс завершился с кодом ${p.code}`;
-      setLogLines((prev) => [...prev, `\n[launcher] ${message}\n`]);
+      pushLog(logBufRef.current, [`\n[launcher] ${message}\n`]);
+      logDirtyRef.current = true;
     });
     return () => { offProgress(); offLog(); offExit(); };
   }, [instance.id]);
+
+  function clearLog() {
+    resetLog(logBufRef.current);
+    logDirtyRef.current = false;
+    setLogSnap({ text: '', base: 0 });
+  }
 
   async function handlePlay(quickPlay = null, forceRestart = false) {
     setError(null);
     setCrash(null);
     setStatus('preparing');
-    setLogLines([]);
+    clearLog();
     setLaunchKey((k) => k + 1);
     setTab('log');
-    const res = await window.api.instances.launch(instance.id, quickPlay, forceRestart);
+    let res;
+    try {
+      res = await window.api.instances.launch(instance.id, quickPlay, forceRestart);
+    } catch (err) {
+      // без этого статус навсегда оставался «Подготовка…» и кнопка «Играть» не включалась
+      setStatus('error');
+      setError(String(err?.message || err).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
+      return;
+    }
     if (res.alreadyStarting) return; // this instance is already being launched (double click)
+    if (res.cancelled) { setStatus('idle'); return; }
     if (!res.ok) {
       setStatus('error');
       if (res.error === 'Already running') {
@@ -361,7 +398,7 @@ export default function Instance({
         ))}
       </div>
 
-      {tab === 'content' && instance.loader === 'horizon' && <HorizonModsTab instance={instance} />}
+      {tab === 'content' && instance.loader === 'horizon' && <HorizonModsTab key={instance.id} instance={instance} />}
       {tab === 'content' && instance.loader !== 'horizon' && (
         <ContentTab
           instance={instance}
@@ -411,7 +448,8 @@ export default function Instance({
           ) : (
             <LogTab
               instance={instance}
-              liveText={logLines.join('')}
+              liveText={logSnap.text}
+              liveBase={logSnap.base}
               launchKey={launchKey}
               toolbarSlot={logToolbarSlot}
               emptyMessage="Здесь появятся логи после запуска сборки."

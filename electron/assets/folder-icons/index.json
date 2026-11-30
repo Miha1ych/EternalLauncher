@@ -1,0 +1,14 @@
+[
+  { "id": "folder_garden_background", "name": "Сад", "category": "background" },
+  { "id": "folder_magic_background", "name": "Магия", "category": "background" },
+  { "id": "folder_miner_background", "name": "Шахта", "category": "background" },
+  { "id": "folder_space_background", "name": "Космос", "category": "background" },
+  { "id": "folder_tech_background", "name": "Техника", "category": "background" },
+  { "id": "folder_slate_background", "name": "Серо-синий", "category": "background" },
+  { "id": "folder_garden_icon", "name": "Садовая папка", "category": "folder" },
+  { "id": "folder_magic_icon", "name": "Магическая папка", "category": "folder" },
+  { "id": "folder_miner_icon", "name": "Шахтёрская папка", "category": "folder" },
+  { "id": "folder_space_icon", "name": "Космическая папка", "category": "folder" },
+  { "id": "folder_tech_icon", "name": "Техническая папка", "category": "folder" },
+  { "id": "folder_orange_icon", "name": "Оранжевая папка", "category": "folder" }
+]

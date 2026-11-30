@@ -51,7 +51,9 @@ const LogLine = memo(function LogLine({ text, level }) {
   );
 });
 
-function ColoredLog({ text }) {
+// base - номер (с нуля) первой строки text в целом журнале. Ключ строки = ее абсолютный номер, а не индекс среза:
+// иначе после заполнения буфера каждая новая строка сдвигала бы ключи всех строк и React перерисовывал их все.
+function ColoredLog({ text, base }) {
   const { lines, levels, hidden } = useMemo(() => {
     const all = text.split('\n').map((l) => l.replace(/\r$/, ''));
     const lv = new Array(all.length);
@@ -63,11 +65,11 @@ function ColoredLog({ text }) {
   return (
     <>
       {hidden > 0 && <div className="lg-note">Показаны последние {MAX_LINES} строк (ещё {hidden} выше). Кнопка «Копировать» копирует весь журнал.</div>}
-      {lines.map((l, i) => <LogLine key={hidden + i} text={l} level={levels[i]} />)}
+      {lines.map((l, i) => <LogLine key={base + hidden + i} text={l} level={levels[i]} />)}
     </>
   );
 }
-export default function LogTab({ instance, liveText, emptyMessage, launchKey, toolbarSlot }) {
+export default function LogTab({ instance, liveText, liveBase = 0, emptyMessage, launchKey, toolbarSlot }) {
   const [bearArt] = useState(() => BEAR_ARTS[Math.floor(Math.random() * BEAR_ARTS.length)]);
   const [logFiles, setLogFiles] = useState([]);
   const [selectedFile, setSelectedFile] = useState(null); // null = Live Log
@@ -99,7 +101,10 @@ export default function LogTab({ instance, liveText, emptyMessage, launchKey, to
   }
 
   const rawText = selectedFile ? historicalContent : liveText;
-  const displayText = filterByLevel(rawText, level);
+  // фильтр по уровню гоняет весь текст построчно - пересчитываем только когда поменялся текст или уровень
+  const displayText = useMemo(() => filterByLevel(rawText, level), [rawText, level]);
+  // нумерация строк от начала журнала есть только у «живого» текста без фильтра; иначе ключи считаются с нуля
+  const keyBase = !selectedFile && level === 'all' ? liveBase : 0;
 
   useEffect(() => {
     if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
@@ -160,7 +165,7 @@ export default function LogTab({ instance, liveText, emptyMessage, launchKey, to
       {toolbarSlot ? createPortal(toolbar, toolbarSlot) : toolbar}
 
       <div className="log-view" ref={scrollRef}>
-        {loadingFile ? 'Загрузка…' : displayText ? <ColoredLog text={displayText} /> : rawText ? 'Нет строк, подходящих под этот фильтр.' : (
+        {loadingFile ? 'Загрузка…' : displayText ? <ColoredLog text={displayText} base={keyBase} /> : rawText ? 'Нет строк, подходящих под этот фильтр.' : (
           <div className="log-empty-bear">
             <pre>{bearArt}</pre>
             <div className="log-empty-message">{emptyMessage}</div>

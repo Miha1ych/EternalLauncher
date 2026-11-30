@@ -149,6 +149,7 @@ export default function SchematicViewer3D({
   blocks, sizeHint, textures, progress = 1,
 }) {
   const canvasRef = useRef(null);
+  const rendererRef = useRef(null);
   const meshesRef = useRef([]); // [{ mesh, ranks }]
   const totalRef = useRef(0);
   const progressRef = useRef(progress);
@@ -174,6 +175,7 @@ export default function SchematicViewer3D({
     camera.position.set(maxDim * 1.3, maxDim * 1.1, maxDim * 1.3);
 
     const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    rendererRef.current = renderer;
     renderer.setSize(width, height, false);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 
@@ -301,8 +303,17 @@ export default function SchematicViewer3D({
       controls.dispose();
       for (const d of disposables) d.dispose();
       renderer.dispose();
+      // контекст здесь не сбрасываем: эффект перезапускается (новая схема, текстуры) на том же <canvas>, а потерянный
+      // контекст на нем не воскресить. Сбрасывается один раз, при уходе компонента (ниже).
     };
   }, [blocks, sizeHint, textures]);
+
+  // Освобождаем WebGL-контекст насовсем, когда просмотрщик закрыт (лимит живых контекстов у Chromium ~16). В dev StrictMode
+  // имитирует уход и возвращает компонент на тот же холст - там не трогаем.
+  useEffect(() => () => {
+    if (import.meta.env?.DEV) return;
+    try { rendererRef.current?.forceContextLoss(); } catch { /* контекста уже нет */ }
+  }, []);
 
   useEffect(() => { applyProgress(progress); }, [progress]);
 

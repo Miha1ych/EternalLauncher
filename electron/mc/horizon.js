@@ -1,10 +1,10 @@
 // Horizon: Minecraft Java Edition rewritten in Rust (github.com/horizon-rust/horizon). A "Rust" instance
 // plays it through Horizon's own programs, the same way the "Minecraft RUST" launcher does:
-//   1. latest nightly from GitHub: the archive's SHA-256 must be listed in SHA256SUMS, and SHA256SUMS must
+//   1. the mirrored Horizon build: the archive's SHA-256 must be listed in SHA256SUMS, and SHA256SUMS must
 //      carry an Ed25519 signature by one of Horizon's release keys (verified here, before anything is unpacked);
 //   2. `horizon-prepare --launch-api` says which Minecraft version and Java it wants;
 //   3. Mojang's files for that version (client, libraries, assets, the server jar horizon-prepare reads once),
-//      every file checked against Mojang's SHA-1, and a JDK of the right major (Adoptium, else Microsoft's);
+//      every file checked against Mojang's SHA-1, and a JDK of the right major (Mojang or Microsoft);
 //   4. `horizon-prepare --prepare ... --complete`, then `horizon-client`, the session going in through stdin only.
 // Everything lives in <userData>/horizon, apart from the normal Minecraft folders.
 const { app } = require('electron');
@@ -15,24 +15,23 @@ const { spawn } = require('child_process');
 const AdmZip = require('adm-zip');
 const paths = require('./paths');
 const javaLib = require('./java');
-const { downloadAll, downloadFile } = require('./download');
+const {
+  downloadAll, downloadFile, downloadChecked,
+} = require('./download');
 const { collectOverrideJobs, extractJobs } = require('./zipExtract');
+const { ASSET, OFFLINE_RELEASE, SIGNED_MANIFEST, downloadOfflineArchive } = require('./horizonOffline');
 const { rulesAllow } = require('./rules');
 const { assertVersionString, safeJoin } = require('./safe');
 const gameProc = require('./gameProc');
 
 const fsp = fs.promises;
-const REPO = 'horizon-rust/horizon';
 // crates/horizon-release-sign/release-keys.txt in the Horizon repository
 const RELEASE_KEYS = ['MU4oiIQcCxkZvbwSjjXs7SySCuM6ywRQ3nGaJYZG0gw='];
 const SPKI_ED25519_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const MANIFEST_URL = 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json';
 const RESOURCES_URL = 'https://resources.download.minecraft.net';
-const ASSET = process.arch === 'arm64' ? 'horizon-windows-arm64.zip' : 'horizon-windows-x64.zip';
 const CLIENT_EXE = 'horizon-client.exe';
 const PREPARE_EXE = 'horizon-prepare.exe';
-const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024;
-const OCTET = 'application/octet-stream';
 // What Horizon implements (shown until the first launch tells the exact version).
 const DEFAULT_MC_VERSION = '26.3';
 
@@ -49,76 +48,19 @@ function assertSupported() {
 
 // ---------- small helpers ----------
 
-async function http(url, { accept, timeout = 25000 } = {}) {
+async function http(url, { redirect = 'follow', timeout = 25000 } = {}) {
   const res = await fetch(url, {
     signal: AbortSignal.timeout(timeout),
-    headers: { 'User-Agent': ua(), ...(accept ? { Accept: accept } : {}) },
+    redirect,
+    headers: { 'User-Agent': ua() },
   });
-  if (!res.ok) throw new Error(`${url} ответил ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(`${url} ответил ${res.status}`), { status: res.status });
   return res;
 }
 
 const httpJson = async (url, opts) => (await http(url, opts)).json();
 
-// SHA-256 of a download, streamed to disk with a size cap; the file only appears under its name when it matches.
-async function downloadChecked(url, dest, sha256, { accept, onProgress } = {}) {
-  await fsp.mkdir(path.dirname(dest), { recursive: true });
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30000); // connecting + headers; the body may take long
-  let res;
-  try {
-    res = await fetch(url, { signal: controller.signal, headers: { 'User-Agent': ua(), ...(accept ? { Accept: accept } : {}) } });
-  } finally {
-    clearTimeout(timer);
-  }
-  if (!res.ok) throw new Error(`Не удалось скачать (${res.status}): ${new URL(url).host}`);
-  const total = Number(res.headers.get('content-length')) || 0;
-  if (total > MAX_ARCHIVE_BYTES) throw new Error('Файл слишком большой');
-  const part = `${dest}.part`;
-  const hash = crypto.createHash('sha256');
-  const out = fs.createWriteStream(part);
-  let loaded = 0;
-  let last = 0;
-  try {
-    const reader = res.body.getReader();
-    for (;;) {
-      // eslint-disable-next-line no-await-in-loop
-      const { done, value } = await reader.read();
-      if (done) break;
-      loaded += value.length;
-      if (loaded > MAX_ARCHIVE_BYTES) { reader.cancel().catch(() => {}); throw new Error('Файл слишком большой'); }
-      hash.update(value);
-      // eslint-disable-next-line no-await-in-loop
-      if (!out.write(value)) await new Promise((r) => out.once('drain', r));
-      const now = Date.now();
-      if (onProgress && now - last > 150) { last = now; onProgress(loaded, total); }
-    }
-    await new Promise((resolve, reject) => { out.end((err) => (err ? reject(err) : resolve())); });
-  } catch (err) {
-    out.destroy();
-    await fsp.rm(part, { force: true });
-    throw err;
-  }
-  if (hash.digest('hex') !== String(sha256).toLowerCase()) {
-    await fsp.rm(part, { force: true });
-    throw new Error('Скачанный файл повреждён или подменён (не совпала контрольная сумма SHA-256)');
-  }
-  await fsp.rename(part, dest);
-  onProgress?.(loaded, total || loaded);
-}
-
-// Tries each place a file can be fetched from; reports every failure when all of them fail.
-async function downloadFromAny(sources, dest, sha256, opts) {
-  const errors = [];
-  for (const s of sources) {
-    try {
-      // eslint-disable-next-line no-await-in-loop
-      await downloadChecked(s.url, dest, sha256, { accept: s.accept, onProgress: opts?.onProgress });
-      return;
-    } catch (err) { errors.push(err.message); }
-  }
-  throw new Error(errors.join('\n'));
-}
+// downloadChecked / downloadFromAny (pinned SHA-256, size cap, https only) live in download.js.
 
 // MB-based progress for the launch screen ("Загрузка … 12 / 180").
 const mbProgress = (stage, report) => (loaded, total) => report({
@@ -147,10 +89,9 @@ async function unzipTo(archive, dest, { onProgress } = {}) {
   });
 }
 
-// ---------- Horizon builds (GitHub nightly) ----------
+// ---------- Horizon builds ----------
 
-// The folder a build lives in: named after its archive's checksum, so it is plain and the same however
-// the release was found (GitHub's API or the direct links).
+// The archive checksum identifies the same build across sources.
 function tagForBuild(sha256) {
   if (!/^[0-9a-f]{64}$/.test(String(sha256))) throw new Error('Странная контрольная сумма Horizon');
   return `nightly-${sha256.slice(0, 12)}`;
@@ -180,74 +121,23 @@ function checksumFor(sums, file) {
   return null;
 }
 
-const githubOnly = (u, hosts) => {
-  const url = new URL(u);
-  if (url.protocol !== 'https:' || !hosts.includes(url.hostname)) throw new Error('Неожиданный адрес файла в релизе Horizon');
-  return u;
-};
-
-// A release file can be fetched through the API address (GitHub's asset servers) or the direct link;
-// github.com/.../download/... answers 504 in some networks even when the API works, so the API goes first.
-const assetSources = (a) => [
-  { url: githubOnly(a.url, ['api.github.com']), accept: OCTET },
-  { url: githubOnly(a.browser_download_url, ['github.com']) },
-];
-
-async function textFrom(sources) {
-  const errors = [];
-  for (const s of sources) {
-    try { return await (await http(s.url, { accept: s.accept })).text(); } catch (err) { errors.push(err.message); }
-  }
-  throw new Error(errors.join('\n'));
-}
-
-// The newest nightly, checked (signature) but not downloaded.
-// GitHub's API answers 403 once an address has made 60 requests in an hour (shared networks hit that), while the
-// direct release links have no such limit — so the API is only a first choice, and the direct links always work as the fallback.
-// The releases a player may pick: the rolling "nightly" and the dated ones ("nightly-2026-11-13").
+// Keep recognising saved pins while Horizon releases are served from the mirror.
 const RELEASE_TAG_RE = /^nightly(-\d{4}-\d{2}-\d{2}(-[A-Za-z0-9]{1,12})?)?$/;
 const isReleaseTag = (t) => typeof t === 'string' && RELEASE_TAG_RE.test(t);
 
-let releasesCache = null;
-// [{ tag, label, date }], newest first: "nightly" (always the latest) is not in the list, the UI offers it as "Последняя".
-async function listReleases(force = false) {
-  if (releasesCache && !force && Date.now() - releasesCache.at < 10 * 60 * 1000) return releasesCache.list;
-  const all = await httpJson(`https://api.github.com/repos/${REPO}/releases?per_page=100`, { accept: 'application/vnd.github+json' });
-  const list = (Array.isArray(all) ? all : [])
-    .filter((r) => r && !r.draft && isReleaseTag(r.tag_name) && r.tag_name !== 'nightly' && (r.assets || []).some((a) => a.name === ASSET))
-    .map((r) => ({ tag: r.tag_name, date: String(r.published_at || '').slice(0, 10), label: r.tag_name.replace(/^nightly-/, '') }))
-    .sort((a, b) => (a.tag < b.tag ? 1 : -1));
-  releasesCache = { at: Date.now(), list };
-  return list;
+async function readOfflineChecksum() {
+  const read = async (name) => (await http(`${SIGNED_MANIFEST}/${name}`, { timeout: 10000, redirect: 'error' })).text();
+  const [sums, sigs] = await Promise.all([read('SHA256SUMS'), read('SHA256SUMS.v2.sig')]);
+  // Bind the bundle to the exact dated release advertised by the mirror.
+  verifySignature(OFFLINE_RELEASE.tag, sums, sigs);
+  const sha256 = checksumFor(sums, ASSET);
+  if (!sha256) throw new Error(`${ASSET} нет в подписанном списке резервного релиза Horizon`);
+  return sha256;
 }
 
-async function latest(releaseTag = 'nightly') {
-  assertSupported();
-  if (!isReleaseTag(releaseTag)) throw new Error('Некорректная версия Horizon');
-  let release = null;
-  try {
-    release = await httpJson(`https://api.github.com/repos/${REPO}/releases/tags/${releaseTag}`, { accept: 'application/vnd.github+json' });
-  } catch { /* the direct links below */ }
-  const sourcesOf = (name) => {
-    if (!release) return [{ url: `https://github.com/${REPO}/releases/download/${releaseTag}/${name}` }];
-    const a = (release.assets || []).find((x) => x.name === name);
-    if (!a) throw new Error(`В релизе Horizon нет файла ${name}`);
-    return assetSources(a);
-  };
-  const sums = await textFrom(sourcesOf('SHA256SUMS'));
-  const sigs = await textFrom(sourcesOf('SHA256SUMS.sig'));
-  // A dated release is the archived copy of what was published as "nightly": its signature was made under that name. Either name is
-  // accepted, but the signature must still be one of Horizon's release keys over exactly these checksums.
-  const names = [...new Set([release?.tag_name || releaseTag, releaseTag, 'nightly'])];
-  let signed = false;
-  let lastError = null;
-  for (const name of names) {
-    try { verifySignature(name, sums, sigs); signed = true; break; } catch (err) { lastError = err; }
-  }
-  if (!signed) throw lastError;
-  const sha256 = checksumFor(sums, ASSET);
-  if (!sha256) throw new Error(`${ASSET} нет в SHA256SUMS`);
-  return { tag: tagForBuild(sha256), sha256, sources: sourcesOf(ASSET) };
+async function listReleases() {
+  await readOfflineChecksum();
+  return [OFFLINE_RELEASE];
 }
 
 function readBuild(dir) {
@@ -264,23 +154,37 @@ function listBuilds() {
     .sort((a, b) => (a.tag < b.tag ? 1 : -1));
 }
 
-async function installBuild(info, report) {
-  const dir = path.join(versionsDir(), info.tag);
-  const existing = readBuild(dir);
-  if (existing) return existing;
-  const archive = path.join(versionsDir(), `.${info.tag}.zip`);
-  const tmp = path.join(versionsDir(), `.${info.tag}.unpacking`);
-  await downloadFromAny(info.sources, archive, info.sha256, { onProgress: mbProgress('horizon-build', report) });
-  report({ stage: 'horizon-unpack' });
-  await unzipTo(archive, tmp);
-  const top = findDirWith(tmp, CLIENT_EXE, 3);
-  if (!top) throw new Error(`В архиве Horizon нет ${CLIENT_EXE}`);
-  await fsp.rm(dir, { recursive: true, force: true });
-  await fsp.rename(top, dir);
-  await fsp.writeFile(path.join(dir, '.installed'), '');
-  await fsp.rm(tmp, { recursive: true, force: true });
-  await fsp.rm(archive, { force: true });
+async function unpackBuild(tag, archive, report) {
+  const dir = path.join(versionsDir(), tag);
+  const tmp = path.join(versionsDir(), `.${tag}.unpacking`);
+  try {
+    report({ stage: 'horizon-unpack' });
+    await unzipTo(archive, tmp);
+    const top = findDirWith(tmp, CLIENT_EXE, 3);
+    if (!top) throw new Error(`В архиве Horizon нет ${CLIENT_EXE}`);
+    await fsp.writeFile(path.join(top, '.installed'), '');
+    await fsp.rm(dir, { recursive: true, force: true });
+    await fsp.rename(top, dir);
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
   return readBuild(dir);
+}
+
+async function installOfflineBuild(report, expectedSha256) {
+  if (expectedSha256) {
+    const existing = readBuild(path.join(versionsDir(), tagForBuild(expectedSha256)));
+    if (existing) return existing;
+  }
+  const bundle = path.join(versionsDir(), '.horizon-offline.zip');
+  const { sha256, archive } = await downloadOfflineArchive(bundle, mbProgress('horizon-build', report), (sums, signatures) => {
+    verifySignature('nightly', sums, signatures);
+    const checksum = checksumFor(sums, ASSET);
+    if (expectedSha256 && checksum !== expectedSha256) throw new Error('Резервный пакет содержит другую версию Horizon');
+    return checksum;
+  });
+  const tag = tagForBuild(sha256);
+  return readBuild(path.join(versionsDir(), tag)) || unpackBuild(tag, archive, report);
 }
 
 // ---------- Java ----------
@@ -303,13 +207,13 @@ async function unpackJava(link, sha256, home, report) {
   return found;
 }
 
-// First choice: Eclipse Temurin (Adoptium). Its files sit on github.com, which answers 504 in some networks,
-// so the fallback is the Microsoft Build of OpenJDK from Microsoft's own servers. Both are full JDKs.
+// Reuse cached JDKs. New downloads use Mojang or Microsoft.
+
 async function ensureJava(major, mojangComponent, report) {
   assertSupported();
   if (!Number.isInteger(major) || major < 8 || major > 99) throw new Error('Странная версия Java');
   // Mojang's own runtime for this Minecraft version comes first: it is the same Java the official launcher
-  // uses, it has javac, and Mojang's CDN is many times faster than GitHub/Microsoft where those are throttled.
+  // uses, it has javac, and it can come from Mojang's CDN.
   if (typeof mojangComponent === 'string' && /^[a-z0-9-]{3,40}$/.test(mojangComponent)) {
     try {
       const exe = await javaLib.ensureManagedRuntime(mojangComponent, ({ completed, total }) => {
@@ -323,14 +227,6 @@ async function ensureJava(major, mojangComponent, report) {
     if (found) return found;
   }
   const arch = process.arch === 'arm64' ? 'aarch64' : 'x64';
-  let adoptium;
-  try {
-    const list = await httpJson(`https://api.adoptium.net/v3/assets/latest/${major}/hotspot?architecture=${arch}&image_type=jdk&os=windows&vendor=eclipse`);
-    const pkg = list?.[0]?.binary?.package;
-    if (!pkg?.link || !pkg?.checksum) throw new Error(`Adoptium не нашёл Java ${major}`);
-    githubOnly(pkg.link, ['github.com', 'api.adoptium.net', 'objects.githubusercontent.com']);
-    return await unpackJava(pkg.link, pkg.checksum, path.join(javaDir(), `temurin-${major}`), report);
-  } catch (err) { adoptium = err; }
   try {
     const link = `https://aka.ms/download-jdk/microsoft-jdk-${major}-windows-${arch}.zip`;
     const text = await (await http(`${link}.sha256sum.txt`)).text();
@@ -338,7 +234,7 @@ async function ensureJava(major, mojangComponent, report) {
     if (!/^[0-9a-fA-F]{64}$/.test(sum || '')) throw new Error('в ответе Microsoft нет SHA-256');
     return await unpackJava(link, sum.toLowerCase(), path.join(javaDir(), `microsoft-${major}`), report);
   } catch (microsoft) {
-    throw new Error(`Не удалось скачать Java ${major}.\nAdoptium: ${adoptium.message}\nMicrosoft: ${microsoft.message}`);
+    throw new Error(`Не удалось скачать Java ${major} от Microsoft: ${microsoft.message}`);
   }
 }
 
@@ -485,7 +381,7 @@ function runPrepare(prepareExe, serverJar, mcDir, javaHome, resources, onFractio
   });
 }
 
-// Which build an instance plays: the one picked last, else the newest installed, else the newest on GitHub.
+// Which build an instance plays: use the installed copy or install the verified mirror release.
 // At most once a day it also looks for a newer nightly (a failed look never blocks starting an installed build).
 // A build pinned by an instance ("play exactly this release") stays on disk and is not what "the latest" falls back to.
 const pinnedTags = (store) => new Set(Object.values((store.get('horizon') || {}).pins || {}).filter((t) => typeof t === 'string'));
@@ -498,13 +394,15 @@ async function resolvePinned(store, report, releaseTag) {
   const known = pins[releaseTag] && listBuilds().find((b) => b.tag === pins[releaseTag]);
   if (known) return known;
   report({ stage: 'horizon-check' });
-  const info = await latest(releaseTag);
-  const build = listBuilds().find((b) => b.tag === info.tag) || await installBuild(info, report);
+  if (releaseTag !== OFFLINE_RELEASE.tag) {
+    throw new Error('Этой версии Horizon нет на зеркале. Чтобы скачать доступную сборку, выберите «Последняя» в настройках сборки.');
+  }
+  const build = await installOfflineBuild(report, await readOfflineChecksum());
   store.set('horizon', { ...(store.get('horizon') || {}), pins: { ...pins, [releaseTag]: build.tag } });
   return build;
 }
 
-async function resolveBuild(store, report, { canPrune = () => true } = {}, pinTag = null) {
+async function resolveSharedBuild(store, report, pinTag = null) {
   if (pinTag) {
     if (!isReleaseTag(pinTag)) throw new Error('Некорректная версия Horizon у этой сборки');
     if (pinTag !== 'nightly') return resolvePinned(store, report, pinTag);
@@ -512,45 +410,66 @@ async function resolveBuild(store, report, { canPrune = () => true } = {}, pinTa
   const state = store.get('horizon') || {};
   const pinned = pinnedTags(store);
   const builds = listBuilds();
-  let played = builds.find((b) => b.tag === state.played) || builds.find((b) => !pinned.has(b.tag)) || null;
-  const dayAgo = Date.now() - 24 * 60 * 60 * 1000;
-  if (!played || !(state.checkedAt > dayAgo)) {
+  let played = builds.find((b) => b.tag === state.played) || builds.find((b) => !pinned.has(b.tag));
+  // The mirror offers one dated release. Keep an installed build, which may be newer.
+  if (!played) {
     report({ stage: 'horizon-check' });
-    try {
-      const info = await latest();
-      store.set('horizon', { ...(store.get('horizon') || {}), checkedAt: Date.now() });
-      if (!played || played.tag !== info.tag) {
-        const installed = builds.find((b) => b.tag === info.tag) || await installBuild(info, report);
-        played = installed;
-        store.set('horizon', { ...(store.get('horizon') || {}), played: installed.tag });
-        if (canPrune()) {
-          const keep = pinnedTags(store);
-          for (const b of listBuilds()) {
-            if (b.tag !== installed.tag && !keep.has(b.tag)) fs.rmSync(b.dir, { recursive: true, force: true });
-          }
-        }
-      }
-    } catch (err) {
-      if (!played) throw err;
-    }
+    played = await installOfflineBuild(report, await readOfflineChecksum());
+    store.set('horizon', { ...state, played: played.tag, pins: { ...state.pins, [OFFLINE_RELEASE.tag]: played.tag } });
+  } else if (state.played !== played.tag) {
+    store.set('horizon', { ...state, played: played.tag });
   }
-  if (!played) throw new Error('Не удалось установить Horizon');
-  if (state.played !== played.tag) store.set('horizon', { ...(store.get('horizon') || {}), played: played.tag });
   return played;
+}
+
+// Launch and repair of any instance can write the same release, JDK or Minecraft resources.
+let preparation = Promise.resolve();
+function queuePreparation(prepare) {
+  const pending = preparation.then(prepare);
+  preparation = pending.catch(() => {});
+  return pending;
 }
 
 // Everything up to the moment the game can start: build, Java, Mojang files, prepared resources.
 // `nativeBuild` ({ tag, dir }): a game built with this instance's native mods (see horizonNative.js) plays instead of the nightly.
-// `pinTag`: the Horizon release this instance is set to play (null / 'nightly' = the latest, kept up to date by the launcher).
-async function prepareInstance(store, report, opts, nativeBuild, pinTag = null) {
+// `pinTag`: a specific release, or null / 'nightly' for the shared build.
+function prepareInstance(store, report, nativeBuild, pinTag = null) {
+  return queuePreparation(() => prepareSharedInstance(store, report, nativeBuild, pinTag));
+}
+
+async function prepareCompilerBase(store, report, pinTag) {
+  const prepared = await prepareInstance(store, report, null, pinTag);
+  const aliases = store.get('horizon')?.pins || {};
+  const tag = Object.keys(aliases).find((name) => aliases[name] === prepared.build.tag) || prepared.build.tag;
+  return { ...prepared.build, tag, resources: prepared.resources };
+}
+
+async function prepareSharedInstance(store, report, nativeBuild, pinTag) {
   assertSupported();
-  const build = nativeBuild || await resolveBuild(store, report, opts, pinTag);
+  const build = nativeBuild || await resolveSharedBuild(store, report, pinTag);
   const prepareExe = path.join(build.dir, PREPARE_EXE);
   const clientExe = path.join(build.dir, CLIENT_EXE);
   const info = await prepareInfo(prepareExe);
-  const resources = path.join(build.dir, '.local', 'horizon-client', info.minecraft);
+  const resourcesPath = (dir) => path.join(dir, '.local', 'horizon-client', info.minecraft);
+  let resources = resourcesPath(build.dir);
   report({ stage: 'horizon-resources' });
-  if (!await resourcesReady(prepareExe, resources)) {
+  // The SDK-built client needs the original prepared assets. Eternal owns this copy outside the
+  // private CLI store, so it needs no registration in the CLI's separate filesystem lease registry.
+  const baseTag = nativeBuild?.base && (store.get('horizon')?.pins?.[nativeBuild.base] || nativeBuild.base);
+  const eternalBase = baseTag && listBuilds().find((entry) => entry.tag === baseTag);
+  let ready = false;
+  if (eternalBase) {
+    const baseResources = resourcesPath(eternalBase.dir);
+    ready = await resourcesReady(prepareExe, baseResources);
+    if (ready) resources = baseResources;
+  }
+  if (!ready) ready = await resourcesReady(prepareExe, resources);
+  if (!ready && nativeBuild?.baseDir && !eternalBase) {
+    const baseResources = resourcesPath(nativeBuild.baseDir);
+    ready = await resourcesReady(prepareExe, baseResources);
+    if (ready) resources = baseResources;
+  }
+  if (!ready) {
     const meta = await installMinecraftFiles(info.minecraft, build.dir, report);
     const component = meta.javaVersion?.majorVersion === info.javaMajor ? meta.javaVersion.component : null;
     const javaHome = await ensureJava(info.javaMajor, component, report);
@@ -608,15 +527,14 @@ function launchProcess(prepared, gameDir, account, settings, quickPlay, onLine, 
 module.exports = {
   DEFAULT_MC_VERSION,
   prepareInstance,
+  prepareCompilerBase,
   launchProcess,
-  downloadChecked,
   // exposed for tests
   tagForBuild,
   verifySignature,
   checksumFor,
-  latest,
   listReleases,
   isReleaseTag,
-  installBuild,
   listBuilds,
+  resolveBuild: (...args) => queuePreparation(() => resolveSharedBuild(...args)),
 };

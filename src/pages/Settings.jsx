@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { LogOutIcon, UserIcon } from '../components/Icons.jsx';
+import { LogOutIcon } from '../components/Icons.jsx';
 import SkinFace from '../components/SkinFace.jsx';
 import GcPicker from '../components/GcPicker.jsx';
 import AccountFace from '../components/AccountFace.jsx';
@@ -68,7 +68,7 @@ const INTERFACE_GROUPS = [
   },
 ];
 export default function Settings({
-  account, onAccountChange, onSettingsChange, updater,
+  account, onAccountChange, onSettingsChange, updater, onNavigate,
 }) {
   const [settings, setSettings] = useState(null);
   const [javaStatus, setJavaStatus] = useState(null);
@@ -189,7 +189,7 @@ export default function Settings({
               {account.type === 'microsoft' ? 'Аккаунт Microsoft' : account.isMain ? 'Оффлайн-аккаунт · основной (ник с сайта)' : 'Оффлайн-аккаунт · скины и плащи Eternal не работают'}
             </div>
           </div>
-          <PremiumButton />
+          <PremiumButton onNavigate={onNavigate} />
           <button className="btn" onClick={handleLogout}><LogOutIcon width={16} height={16} /> Выйти</button>
         </div>
       ) : (
@@ -546,11 +546,25 @@ export default function Settings({
       <div className="authors">
         <div className="authors-title">Авторы:</div>
         <div className="authors-row">
-          {AUTHORS.map((a) => (
-            <div className="author" key={a.name} data-name={a.name}>
-              <SkinFace src={a.skin} size={56} className="author-head" />
-            </div>
-          ))}
+          {AUTHORS.map((a) => {
+            const face = <SkinFace src={a.skin} size={56} className="author-head" />;
+            return a.telegramUrl ? (
+              <button
+                type="button"
+                className="author author-link"
+                key={a.name}
+                data-name={a.name}
+                aria-label={a.name + ' в Telegram'}
+                onClick={() => window.api.shell.openExternal(a.telegramUrl)}
+              >
+                {face}
+              </button>
+            ) : (
+              <div className="author" key={a.name} data-name={a.name}>
+                {face}
+              </div>
+            );
+          })}
         </div>
         {SUPPORTERS.length > 0 && (
           <>

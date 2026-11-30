@@ -5,6 +5,8 @@ import {
 } from './Icons.jsx';
 import { MEM_STEP, MEM_FLOOR, memoryCap, formatMb } from '../utils/memory.js';
 import GcPicker from './GcPicker.jsx';
+import IconBuilder from './IconBuilder.jsx';
+import IconFilePicker from './IconFilePicker.jsx';
 
 const TABS = [
   { id: 'general', label: 'Основные', icon: InfoIcon },
@@ -86,7 +88,7 @@ function HorizonVersionPicker({ instance, onInstallChanged }) {
     setSaving(false);
     if (res.ok) {
       onInstallChanged(res.instance);
-      setNote(value ? 'Версия сохранена. Нужная сборка Horizon скачается при ближайшем запуске.' : 'Сборка будет играть последнюю версию Horizon.');
+      setNote(value ? 'Версия сохранена. Лаунчер использует её при следующем запуске.' : 'Сборка будет играть последнюю версию Horizon.');
     } else setError(res.error);
   }
 
@@ -266,6 +268,7 @@ function GameTab({ instance }) {
 function GeneralTab({ instance, onClose, onRenamed, onDeleted, onDuplicated }) {
   const [name, setName] = useState(instance.name);
   const [icon, setIcon] = useState(instance.icon);
+  const [iconLayers, setIconLayers] = useState(instance.iconLayers);
   const [iconBusy, setIconBusy] = useState(false);
   const [iconError, setIconError] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -275,6 +278,7 @@ function GeneralTab({ instance, onClose, onRenamed, onDeleted, onDuplicated }) {
 
   const [globalMax, setGlobalMax] = useState(null);
 
+
   useEffect(() => {
     window.api.system.totalMemoryMb().then(setTotalMem).catch(() => {});
     window.api.settings.get().then((s) => setGlobalMax(s.maxMemoryMb)).catch(() => {});
@@ -283,6 +287,7 @@ function GeneralTab({ instance, onClose, onRenamed, onDeleted, onDuplicated }) {
   useEffect(() => {
     setName(instance.name);
     setIcon(instance.icon);
+    setIconLayers(instance.iconLayers);
     setMinMem(instance.minMemoryMb || '');
     setMaxMem(instance.maxMemoryMb || '');
   }, [instance.id]);
@@ -310,17 +315,23 @@ function GeneralTab({ instance, onClose, onRenamed, onDeleted, onDuplicated }) {
     setJavaArgs(instance.javaArgs || '');
   }, [instance.id]);
 
+  // Why the main process refused the arguments (a flag that runs a system command, too long...): without it the field keeps the text
+  // and the person believes it was saved.
+  const [javaError, setJavaError] = useState(null);
+
+  function javaSaved(res) {
+    if (res.ok) { setJavaError(null); onRenamed(res.instance); } else setJavaError(res.error || 'Не удалось сохранить аргументы.');
+  }
+
   async function persistJava() {
     if ((javaPath.trim() || '') === (instance.javaPath || '') && (javaArgs.trim() || '') === (instance.javaArgs || '')) return;
-    const res = await window.api.instances.updateJava(instance.id, { javaPath, javaArgs });
-    if (res.ok) onRenamed(res.instance);
+    javaSaved(await window.api.instances.updateJava(instance.id, { javaPath, javaArgs }));
   }
 
   // Выбор G1/ZGC сразу сохраняется (поле ниже показывает получившиеся аргументы)
   async function persistGc(nextArgs) {
     setJavaArgs(nextArgs);
-    const res = await window.api.instances.updateJava(instance.id, { javaPath, javaArgs: nextArgs });
-    if (res.ok) onRenamed(res.instance);
+    javaSaved(await window.api.instances.updateJava(instance.id, { javaPath, javaArgs: nextArgs }));
   }
 
   const [presetNote, setPresetNote] = useState(null);
@@ -380,8 +391,30 @@ function GeneralTab({ instance, onClose, onRenamed, onDeleted, onDuplicated }) {
     let res;
     try { res = await window.api.instances.setIcon(instance.id); } finally { setIconBusy(false); }
     if (!res.ok && !res.canceled) setIconError(res.error || 'Не удалось поставить иконку.');
-    if (res.ok) { setIcon(res.instance.icon); onRenamed(res.instance); }
+    if (res.ok) {
+      setIcon(res.instance.icon);
+      setIconLayers(null);
+      onRenamed(res.instance);
+    }
     else if (!res.canceled && res.error) alert(res.error);
+  }
+
+  async function saveCraftedIcon(backgroundId, wormId) {
+    setIconBusy(true);
+    setIconError(null);
+    try {
+      const res = await window.api.instances.setIconPreset(instance.id, backgroundId, wormId);
+      if (!res.ok) {
+        setIconError(res.error || 'Не удалось сохранить иконку.');
+        return;
+      }
+      setIcon(res.instance.icon);
+      onRenamed(res.instance);
+    } catch {
+      setIconError('Не удалось сохранить иконку.');
+    } finally {
+      setIconBusy(false);
+    }
   }
 
   async function handleDuplicate() {
@@ -411,12 +444,10 @@ function GeneralTab({ instance, onClose, onRenamed, onDeleted, onDuplicated }) {
           <input value={name} onChange={(e) => setName(e.target.value)} onBlur={saveName} onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()} />
           <div>
             <label className="settings-block-label">Иконка</label>
-            <button className="settings-icon-picker" onClick={pickIcon} disabled={iconBusy} title="Изменить иконку: подойдёт любая картинка PNG, JPG, GIF или WebP до 25 МБ, лаунчер сам уменьшит её">
-              {icon ? <img src={icon} alt="" /> : <BoxIcon width={28} height={28} />}
-              <span className="settings-icon-picker-edit"><EditIcon width={13} height={13} /></span>
-            </button>
+            <IconFilePicker icon={icon} onClick={pickIcon} disabled={iconBusy} title="Изменить иконку: подойдёт любая картинка PNG, JPG, GIF или WebP до 25 МБ, лаунчер сам уменьшит её" />
           </div>
         </div>
+        <IconBuilder layers={iconLayers} currentIcon={icon} onChange={setIconLayers} onSave={saveCraftedIcon} disabled={iconBusy} />
         {iconBusy && <p className="settings-block-hint">Обрабатываю картинку…</p>}
         {iconError && <p className="error-text" style={{ marginTop: 8 }}>{iconError}</p>}
         <p className="settings-block-hint">Иконка сборки: любая картинка PNG, JPG, GIF или WebP до 25 МБ. Лаунчер сам уменьшит её до маленького квадратного значка.</p>
@@ -481,6 +512,7 @@ function GeneralTab({ instance, onClose, onRenamed, onDeleted, onDuplicated }) {
           onBlur={persistJava}
           placeholder="Доп. аргументы JVM только для этой сборки, например -XX:+UseZGC"
         />
+        {javaError && <p className="error-text" style={{ marginTop: 8 }}>{javaError}</p>}
         <p className="settings-block-hint">Аргументы добавляются к общим из Настроек лаунчера. Саму Java (её версию) для сборки выбирайте на вкладке «Установка».</p>
       </div>
       )}
@@ -602,6 +634,9 @@ function InstallTab({ instance, onInstallChanged }) {
   const [loaderVersions, setLoaderVersions] = useState([]);
   const [loaderVersion, setLoaderVersion] = useState(instance.loaderVersion || '');
   const [savingInstall, setSavingInstall] = useState(false);
+  const [versionsLoading, setVersionsLoading] = useState(false);
+  const [loadError, setLoadError] = useState(null);
+  const [saveError, setSaveError] = useState(null);
 
   const [repairing, setRepairing] = useState(false);
   const [repairProgress, setRepairProgress] = useState(null);
@@ -623,11 +658,29 @@ function InstallTab({ instance, onInstallChanged }) {
   useEffect(() => {
     if (!editing || !mcVersion) return;
     const fetcher = LOADER_FETCHERS[loader];
+    let alive = true; // ответ для прежнего загрузчика/версии не должен затереть список нового
+    setLoadError(null);
+    setLoaderVersions([]);
     if (fetcher) {
-      fetcher(mcVersion).then(setLoaderVersions).catch(() => setLoaderVersions([]));
+      setVersionsLoading(true);
+      fetcher(mcVersion).then((list) => {
+        if (!alive) return;
+        const versions = Array.isArray(list) ? list : [];
+        setLoaderVersions(versions);
+        // версия чужого загрузчика/другой версии игры в новом списке не значится — берем первую из списка
+        setLoaderVersion((cur) => (versions.some((l) => l.loaderVersion === cur) ? cur : (versions[0]?.loaderVersion || '')));
+        setVersionsLoading(false);
+      }).catch(() => {
+        if (!alive) return;
+        setLoaderVersion('');
+        setLoadError('Не удалось загрузить список версий загрузчика. Проверьте интернет и попробуйте ещё раз.');
+        setVersionsLoading(false);
+      });
     } else {
-      setLoaderVersions([]);
+      setVersionsLoading(false);
+      setLoaderVersion('');
     }
+    return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editing, loader, mcVersion]);
 
@@ -642,12 +695,16 @@ function InstallTab({ instance, onInstallChanged }) {
 
   async function saveInstall() {
     setSavingInstall(true);
+    setSaveError(null);
     const res = await window.api.instances.updateInstall(instance.id, {
       mcVersion, loader, loaderVersion: loader === 'vanilla' ? null : loaderVersion,
     });
     setSavingInstall(false);
-    if (res.ok) { onInstallChanged(res.instance); setEditing(false); }
+    if (res.ok) { onInstallChanged(res.instance); setEditing(false); } else setSaveError(res.error || 'Не удалось сохранить.');
   }
+
+  // не-vanilla: сохранять можно только версию загрузчика из актуального списка
+  const loaderVersionValid = loader === 'vanilla' || (!versionsLoading && loaderVersions.some((l) => l.loaderVersion === loaderVersion));
 
   async function handleRepair() {
     setRepairing(true);
@@ -704,9 +761,11 @@ function InstallTab({ instance, onInstallChanged }) {
               />
             </div>
           )}
+          {loadError && <div className="error-text">{loadError}</div>}
+          {saveError && <div className="error-text">{saveError}</div>}
           <div className="modal-actions" style={{ marginTop: 4 }}>
             <button className="btn" onClick={() => setEditing(false)}>Отмена</button>
-            <button className="btn btn-primary" onClick={saveInstall} disabled={savingInstall}>
+            <button className="btn btn-primary" onClick={saveInstall} disabled={savingInstall || !loaderVersionValid}>
               {savingInstall ? 'Сохранение…' : 'Сохранить'}
             </button>
           </div>

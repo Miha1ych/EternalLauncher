@@ -3,11 +3,9 @@
 // dependencies are looked up for this instance's Minecraft version and loader,
 // downloaded, and their own dependencies followed in turn.
 const path = require('path');
-const paths = require('./paths');
 const content = require('./content');
 const modrinth = require('./modrinth');
 const curseforge = require('./curseforge');
-const { downloadFile } = require('./download');
 
 const MR = 'https://api.modrinth.com/v2';
 const MAX_DEPTH = 6;
@@ -158,4 +156,4 @@ async function installForCurseforge({ apiKey, instanceId, instance, modId, file 
   return result;
 }
 
-module.exports = { installForModrinth, installForCurseforge };
+module.exports = { installForModrinth, installForCurseforge, modStem };

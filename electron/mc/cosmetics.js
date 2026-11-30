@@ -76,8 +76,10 @@ function jvmArgs({ offline = false, metricsPort = null, overlayKeyId = null, acc
   for (const name of FILES) if (!fs.existsSync(path.join(src, name))) return [];
   const dir = runDir(src);
   const options = ['eternal-core.jar', `${license.siteUrl().origin}/api/skins`];
-  // Отладка (для разработчика): ETERNAL_COSMETICS_DEBUG=<файл с латинским путём> — агент пишет туда, что он делает
-  if (process.env.ETERNAL_COSMETICS_DEBUG && isAscii(process.env.ETERNAL_COSMETICS_DEBUG)) options.push(process.env.ETERNAL_COSMETICS_DEBUG);
+  // Отладка (для разработчика): ETERNAL_COSMETICS_DEBUG=<файл с латинским путём> — агент пишет туда, что он делает (в том числе нажатые
+  // клавиши), поэтому, как и остальные ETERNAL_* для разработчика, действует только при запуске из исходников, не в установленной версии.
+  const debugFile = !app.isPackaged && process.env.ETERNAL_COSMETICS_DEBUG;
+  if (debugFile && isAscii(debugFile)) options.push(debugFile);
   const args = [`-javaagent:${path.join(dir, 'eternal-agent.jar')}=${options.join('|')}`];
   if (offline) args.push('-Deternal.offline=1');
   const self = selfSkinArg(account);

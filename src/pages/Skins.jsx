@@ -1,3 +1,5 @@
+import { withCapePreviews } from '../utils/capePreviews.js';
+import { useCapePreview } from '../utils/useCapePreview.js';
 import {
   Suspense, lazy, useEffect, useMemo, useRef, useState,
 } from 'react';
@@ -7,8 +9,9 @@ import { attachBreasts } from '../utils/breasts.js';
 import { useGenderLook } from '../utils/useGenderLook.js';
 import { attachFreshEyes } from '../utils/freshEyes.js';
 import { useFreshLook } from '../utils/useFreshLook.js';
-import { defaultSkinFor } from '../utils/defaultSkin.js';
-import { usePremium, openPremium } from '../utils/usePremium.js';
+import { defaultSkinFor, SKIN_LIBRARY_CHANGED } from '../utils/defaultSkin.js';
+import { disposeViewer } from '../utils/disposeViewer.js';
+import { usePremium } from '../utils/usePremium.js';
 import { PlusIcon, TrashIcon, WrenchIcon } from '../components/Icons.jsx';
 import CustomizeModal from '../components/CustomizeModal.jsx';
 
@@ -18,6 +21,7 @@ const CharacterMenu = lazy(() => import('../components/CharacterMenu.jsx'));
 import { detectVariant } from '../utils/skinVariant.js';
 import HeartParticles from '../components/HeartParticles.jsx';
 import heartFrame from '../assets/hearts/heart_2.png';
+import './skins-layout.css';
 
 // Static (non-interactive, non-rotating) 3D render of a skin for library
 // cards — a rendered model instead of the flat unwrapped texture sheet. The
@@ -80,7 +84,7 @@ function SkinThumbnail({ src, variant, size = 240 }) {
   }, [src, variant, size, visible]);
 
   return (
-    <div ref={holderRef} className="skins-thumb" style={{ width: size, height: size }}>
+    <div ref={holderRef} className="skins-thumb">
       {url && <img src={url} width={size} height={size} alt="" draggable={false} />}
     </div>
   );
@@ -104,7 +108,7 @@ function CapeThumb({ cape, unit = 9 }) {
   );
 }
 
-export default function Skins({ account, onAccountChange, initialView }) {
+export default function Skins({ account, onAccountChange, view = 'skins', onViewChange, onNavigate }) {
   const canvasRef = useRef(null);
   const viewerRef = useRef(null);
   const [skins, setSkins] = useState([]);
@@ -127,26 +131,34 @@ export default function Skins({ account, onAccountChange, initialView }) {
   const [variantOverride, setVariantOverride] = useState(null);
   const [capeOverride, setCapeOverride] = useState(undefined); // undefined = follow account.capes
   // Our own capes (kept on the site, shown in every Eternal player's game): a second tab next to the skin library.
-  const [view, setView] = useState(initialView === 'capes' || initialView === 'particles' ? initialView : 'skins'); // 'skins' | 'capes' | 'particles'
   const [capes, setCapes] = useState(null); // null = loading
   const [capesError, setCapesError] = useState(null);
   const [capeBusy, setCapeBusy] = useState(false);
 
   function load() {
-    window.api.skins.list().then(setSkins);
+    window.api.skins.list().then((list) => {
+      setSkins(list);
+      window.dispatchEvent(new CustomEvent(SKIN_LIBRARY_CHANGED, { detail: list }));
+    });
   }
 
   useEffect(load, []);
 
   function loadCapes() {
     setCapesError(null);
-    window.api.skins.listCapes().then((res) => { if (res.ok) setCapes(res.capes); else setCapesError(res.error); }).catch(() => setCapesError('Не удалось получить список плащей'));
+    window.api.skins.listCapes().then((res) => { if (res.ok) setCapes(withCapePreviews(res.capes)); else setCapesError(res.error); }).catch(() => setCapesError('Не удалось получить список плащей'));
   }
   useEffect(loadCapes, []);
 
   // Our cape is a Premium thing; "known off" = the site answered and there is no active subscription (the server refuses it as well).
   const premium = usePremium();
   const premiumKnownOff = premium.loaded && premium.ok && !premium.active;
+  const navigateRef = useRef(null);
+  useEffect(() => {
+    navigateRef.current = onNavigate;
+    return () => { navigateRef.current = null; };
+  }, [onNavigate]);
+  const openPremium = () => navigateRef.current?.('premium');
   const customCapeId = account?.customCapeId || null;
   const customCape = capes?.find((c) => c.id === customCapeId) || null;
 
@@ -205,7 +217,7 @@ export default function Skins({ account, onAccountChange, initialView }) {
     viewer.controls.enableZoom = false;
     viewer.autoRotate = false;
     viewerRef.current = viewer;
-    return () => viewer.dispose();
+    return () => { disposeViewer(viewer); viewerRef.current = null; };
   }, []);
 
   const { handleViewerClick } = useSkinReactions(viewerRef, canvasRef);
@@ -244,17 +256,23 @@ export default function Skins({ account, onAccountChange, initialView }) {
 
   const currentVariant = variantOverride || account?.skinVariant;
 
-  // No skin of its own (a new offline account): one of Minecraft's default characters is shown instead of an empty stage.
   const fallbackSkin = !selectedSkin && !account?.skinUrl ? defaultSkinFor(account, skins) : null;
+  const skinLoadRef = useRef(Promise.resolve());
   useEffect(() => {
     const viewer = viewerRef.current;
-    if (!viewer) return;
+    if (!viewer) return undefined;
     const url = selectedSkin ? selectedSkin.dataUrl : account?.skinUrl || fallbackSkin?.dataUrl;
-    if (!url) return;
     const variant = selectedSkin ? selectedSkin.variant : account?.skinUrl ? currentVariant : fallbackSkin?.variant;
-    viewer.loadSkin(url, { model: variant === 'slim' ? 'slim' : 'default' }).catch(() => {
-      setError('Не удалось загрузить текстуру скина для предпросмотра.');
+    // Загрузки идут по очереди и устаревшая пропускается: иначе медленный ответ на прежний скин мог лечь поверх нового.
+    let alive = true;
+    skinLoadRef.current = skinLoadRef.current.then(() => {
+      if (!alive) return undefined;
+      if (!url) return viewer.resetSkin();
+      return viewer.loadSkin(url, { model: variant === 'slim' ? 'slim' : 'default' }).catch(() => {
+        if (alive) setError('Не удалось загрузить текстуру скина для предпросмотра.');
+      });
     });
+    return () => { alive = false; };
   }, [selectedSkin, account?.skinUrl, currentVariant, fallbackSkin?.id]);
 
   const activeCape = capeOverride !== undefined ? capeOverride : ((account?.capes || []).find((c) => c.state === 'ACTIVE') || null);
@@ -262,14 +280,7 @@ export default function Skins({ account, onAccountChange, initialView }) {
   // "Без плаща" is worn when neither our cape nor (for a Microsoft account) a Mojang one is on.
   const noCapeWorn = !customCapeId && !(isMicrosoft && activeCape);
 
-  // Our cape (if the account wears one) is what the others see, so it is what the preview shows; otherwise the Mojang cape.
-  useEffect(() => {
-    const viewer = viewerRef.current;
-    if (!viewer) return;
-    const url = customCape?.url || activeCape?.url || null;
-    if (url) viewer.loadCape(url).catch(() => {});
-    else viewer.loadCape(null);
-  }, [activeCape, customCape?.url]);
+  useCapePreview(viewerRef, customCapeId, customCape?.url, activeCape?.url);
 
   async function handleAdd() {
     setAdding(true);
@@ -364,10 +375,13 @@ export default function Skins({ account, onAccountChange, initialView }) {
       <div className="skins-layout">
         <div className="skins-viewer-card">
           <div className="skins-viewer-stage">
-            <canvas
-              ref={canvasRef} width={600} height={760} onClick={handleViewerClick}
-              onContextMenu={(e) => { e.preventDefault(); if (account) setMenuOpen(true); }}
-            />
+            <div className="skins-viewer-model">
+              <canvas
+                ref={canvasRef} width={600} height={760} onClick={handleViewerClick}
+                onContextMenu={(e) => { e.preventDefault(); if (account) setMenuOpen(true); }}
+              />
+              {view === 'particles' && heartsOn && <HeartParticles className="skins-hearts" />}
+            </div>
             {menuOpen && (
               <Suspense fallback={null}>
                 <CharacterMenu account={account} onClose={() => setMenuOpen(false)} onPick={(id) => { setMenuOpen(false); if (id === 'gender') setGenderOpen(true); else setFreshOpen(true); }} />
@@ -393,7 +407,6 @@ export default function Skins({ account, onAccountChange, initialView }) {
                 />
               </Suspense>
             )}
-            {view === 'particles' && heartsOn && <HeartParticles className="skins-hearts" />}
           </div>
           <div className="skins-viewer-label">
             {previewName}
@@ -410,9 +423,9 @@ export default function Skins({ account, onAccountChange, initialView }) {
         <div className="skins-library">
           <div className="content-toolbar">
             <div className="pill-tabs" style={{ marginBottom: 0 }}>
-              <button className={`pill-tab ${view === 'skins' ? 'active' : ''}`} onClick={() => setView('skins')}>Скины</button>
-              <button className={`pill-tab ${view === 'capes' ? 'active' : ''}`} onClick={() => setView('capes')}>Плащи</button>
-              <button className={`pill-tab ${view === 'particles' ? 'active' : ''}`} onClick={() => setView('particles')}>Частицы</button>
+              <button className={`pill-tab ${view === 'skins' ? 'active' : ''}`} onClick={() => onViewChange('skins')}>Скины</button>
+              <button className={`pill-tab ${view === 'capes' ? 'active' : ''}`} onClick={() => onViewChange('capes')}>Плащи</button>
+              <button className={`pill-tab ${view === 'particles' ? 'active' : ''}`} onClick={() => onViewChange('particles')}>Частицы</button>
             </div>
             {view === 'skins' && (
               <>
@@ -429,130 +442,132 @@ export default function Skins({ account, onAccountChange, initialView }) {
             )}
           </div>
 
-          {view === 'skins' && isOffline && publishNote && (
-            publishNote.ok
-              ? <p style={{ color: 'var(--success)', fontSize: 13, margin: '0 0 12px' }}>Скин загружен на сервер.</p>
-              : (
-                <p className="error-text" style={{ margin: '0 0 12px' }}>
-                  Скин не загружен на сервер: {publishNote.error}{' '}
-                  <button className="btn-text" onClick={retryPublish}>Повторить</button>
-                </p>
-              )
-          )}
+          <div className="skins-library-list" role="region" aria-label="Каталог скинов и косметики" tabIndex={0}>
+            {view === 'skins' && isOffline && publishNote && (
+              publishNote.ok
+                ? <p style={{ color: 'var(--success)', fontSize: 13, margin: '0 0 12px' }}>Скин загружен на сервер.</p>
+                : (
+                  <p className="error-text" style={{ margin: '0 0 12px' }}>
+                    Скин не загружен на сервер: {publishNote.error}{' '}
+                    <button className="btn-text" onClick={retryPublish}>Повторить</button>
+                  </p>
+                )
+            )}
 
-          {view === 'particles' ? (
-            <>
-              {!account && <div className="hint-text" style={{ marginBottom: 12 }}>Войдите в аккаунт, чтобы надеть частицы.</div>}
-              <div className="skins-grid">
-                <div
-                  className={`skins-card ${!heartsOn ? 'active' : ''} ${!account || heartsBusy ? 'disabled' : ''}`}
-                  onClick={() => heartsOn && toggleHearts()}
-                  title="Без частиц"
-                >
-                  {!heartsOn && <span className="skins-worn-badge">Надето</span>}
-                  <div className="cape-thumb cape-thumb-none">нет</div>
-                  <div className="skins-card-name">Без частиц</div>
-                </div>
-                <div
-                  className={`skins-card ${heartsOn ? 'active' : ''} ${!account || heartsBusy ? 'disabled' : ''}`}
-                  onClick={() => !heartsOn && toggleHearts()}
-                  title={premiumKnownOff ? 'Частицы доступны с Премиумом' : 'Надеть сердечки'}
-                >
-                  {heartsOn && <span className="skins-worn-badge">Надето</span>}
-                  {premiumKnownOff && <span className="skins-worn-badge premium-badge">Premium</span>}
-                  <div className="particle-preview">
-                    <img src={heartFrame} alt="" />
-                    <HeartParticles />
-                  </div>
-                  <div className="skins-card-name">Сердечки</div>
-                </div>
-              </div>
-              <p className="settings-block-hint">
-                Сердечки появляются вокруг вас в игре при следующем запуске и видны игрокам с лаунчером Eternal. Работают на Minecraft 26.1 и новее и на NeoForge 1.20.5+ (на других версиях частиц не будет). Сердечки Eternal видны с картинками Chubrik у всех, у кого включены «Скины, плащи и украшения Eternal» (в Настройках); из-за этого сердечки от размножения животных тоже выглядят так.
-              </p>
-            </>
-          ) : view === 'capes' ? (
-            <>
-              {!account && <div className="hint-text" style={{ marginBottom: 12 }}>Войдите в аккаунт, чтобы выбрать плащ.</div>}
-              {capesError && <p className="error-text">{capesError}{' '}<button className="btn-text" onClick={loadCapes}>Повторить</button></p>}
-              {capes === null && !capesError && <div className="progress-label">Загружаю плащи…</div>}
-              {capes && (
+            {view === 'particles' ? (
+              <>
+                {!account && <div className="hint-text" style={{ marginBottom: 12 }}>Войдите в аккаунт, чтобы надеть частицы.</div>}
                 <div className="skins-grid">
                   <div
-                    className={`skins-card ${noCapeWorn ? 'active' : ''} ${!account || capeBusy ? 'disabled' : ''}`}
-                    onClick={() => account && !capeBusy && (isMicrosoft && activeCape ? applyMojangCape(null) : applyCape(null))}
-                    title="Снять плащ"
+                    className={`skins-card ${!heartsOn ? 'active' : ''} ${!account || heartsBusy ? 'disabled' : ''}`}
+                    onClick={() => heartsOn && toggleHearts()}
+                    title="Без частиц"
                   >
-                    {noCapeWorn && <span className="skins-worn-badge">Надет</span>}
+                    {!heartsOn && <span className="skins-worn-badge">Надето</span>}
                     <div className="cape-thumb cape-thumb-none">нет</div>
-                    <div className="skins-card-name">Без плаща</div>
+                    <div className="skins-card-name">Без частиц</div>
                   </div>
-                  {capes.map((c) => (
-                    <div
-                      key={c.id}
-                      className={`skins-card ${customCapeId === c.id ? 'active' : ''} ${!account || capeBusy ? 'disabled' : ''}`}
-                      onClick={() => { if (!account || capeBusy) return; if (premiumKnownOff) openPremium(); else applyCape(c.id); }}
-                      title={premiumKnownOff ? 'Плащ доступен с Премиумом' : 'Надеть этот плащ'}
-                    >
-                      {customCapeId === c.id && <span className="skins-worn-badge">Надет</span>}
-                      {premiumKnownOff && <span className="skins-worn-badge premium-badge">Premium</span>}
-                      <CapeThumb cape={c} />
-                      <div className="skins-card-name">{c.name}</div>
+                  <div
+                    className={`skins-card ${heartsOn ? 'active' : ''} ${!account || heartsBusy ? 'disabled' : ''}`}
+                    onClick={() => !heartsOn && toggleHearts()}
+                    title={premiumKnownOff ? 'Частицы доступны с Премиумом' : 'Надеть сердечки'}
+                  >
+                    {heartsOn && <span className="skins-worn-badge">Надето</span>}
+                    {premiumKnownOff && <span className="skins-worn-badge premium-badge">Premium</span>}
+                    <div className="particle-preview">
+                      <img src={heartFrame} alt="" />
+                      <HeartParticles />
                     </div>
-                  ))}
+                    <div className="skins-card-name">Сердечки</div>
+                  </div>
                 </div>
-              )}
-              {isMicrosoft && (account.capes || []).length > 0 && (
-                <>
-                  <h3 className="settings-block-label" style={{ margin: '22px 0 8px' }}>Плащи лицензии</h3>
+                <p className="settings-block-hint">
+                  Сердечки появляются вокруг вас в игре при следующем запуске и видны игрокам с лаунчером Eternal. Работают на Minecraft 26.1 и новее и на NeoForge 1.20.5+ (на других версиях частиц не будет). Сердечки Eternal видны с картинками Chubrik у всех, у кого включены «Скины, плащи и украшения Eternal» (в Настройках); из-за этого сердечки от размножения животных тоже выглядят так.
+                </p>
+              </>
+            ) : view === 'capes' ? (
+              <>
+                {!account && <div className="hint-text" style={{ marginBottom: 12 }}>Войдите в аккаунт, чтобы выбрать плащ.</div>}
+                {capesError && <p className="error-text">{capesError}{' '}<button className="btn-text" onClick={loadCapes}>Повторить</button></p>}
+                {capes === null && !capesError && <div className="progress-label">Загружаю плащи…</div>}
+                {capes && (
                   <div className="skins-grid">
-                    {account.capes.map((c) => (
+                    <div
+                      className={`skins-card ${noCapeWorn ? 'active' : ''} ${!account || capeBusy ? 'disabled' : ''}`}
+                      onClick={() => account && !capeBusy && (isMicrosoft && activeCape ? applyMojangCape(null) : applyCape(null))}
+                      title="Снять плащ"
+                    >
+                      {noCapeWorn && <span className="skins-worn-badge">Надет</span>}
+                      <div className="cape-thumb cape-thumb-none">нет</div>
+                      <div className="skins-card-name">Без плаща</div>
+                    </div>
+                    {capes.map((c) => (
                       <div
                         key={c.id}
-                        className={`skins-card ${!customCapeId && activeCape?.id === c.id ? 'active' : ''} ${capeBusy ? 'disabled' : ''}`}
-                        onClick={() => !capeBusy && applyMojangCape(c)}
-                        title="Надеть этот плащ (он применится к профилю Microsoft)"
+                        className={`skins-card ${customCapeId === c.id ? 'active' : ''} ${!account || capeBusy ? 'disabled' : ''}`}
+                        onClick={() => { if (!account || capeBusy) return; if (premiumKnownOff) openPremium(); else applyCape(c.id); }}
+                        title={premiumKnownOff ? 'Плащ доступен с Премиумом' : 'Надеть этот плащ'}
                       >
-                        {!customCapeId && activeCape?.id === c.id && <span className="skins-worn-badge">Надет</span>}
+                        {customCapeId === c.id && <span className="skins-worn-badge">Надет</span>}
+                        {premiumKnownOff && <span className="skins-worn-badge premium-badge">Premium</span>}
                         <CapeThumb cape={c} />
-                        <div className="skins-card-name">{c.alias || 'Плащ'}</div>
+                        <div className="skins-card-name">{c.name}</div>
                       </div>
                     ))}
                   </div>
-                </>
-              )}
-              {isMicrosoft && (
-                <p className="settings-block-hint">Наш плащ видят игроки с лаунчером Eternal (и вы сами в своей игре); плащ лицензии остаётся на профиле — его видят остальные игроки. Отключается в Настройках: «Плащи Eternal на лицензии».</p>
-              )}
-            </>
-          ) : skins.length === 0 ? (
-            <div className="empty-state"><p>Библиотека скинов пуста. Добавьте PNG-файл скина (64×64) — режим Classic/Slim определится автоматически.</p></div>
-          ) : (
-            <div className="skins-grid">
-              {visibleSkins.map((s) => (
-                <div
-                  key={s.id}
-                  className={`skins-card ${selected === s.id ? 'active' : ''} ${!account ? 'disabled' : ''}`}
-                  onClick={() => account && handleCardClick(s)}
-                  title={
-                    !account ? 'Войдите в аккаунт, чтобы работать со скинами'
-                      : account.type === 'microsoft' ? 'Нажмите, чтобы применить этот скин'
-                        : 'Нажмите, чтобы надеть этот скин (применится при следующем запуске сборки)'
-                  }
-                >
-                  {wornId === s.id && <span className="skins-worn-badge">Надет</span>}
-                  <SkinThumbnail src={s.dataUrl} variant={s.variant} size={240} />
-                  <div className="skins-card-name">{s.name}</div>
-                  <button className="skins-variant-toggle" onClick={(e) => handleToggleVariant(s, e)} title="Переключить Classic/Slim">
-                    {s.variant === 'slim' ? 'Slim' : 'Classic'}
-                  </button>
-                  <button className="icon-btn danger skins-card-delete" onClick={(e) => handleDelete(s.id, e)}>
-                    <TrashIcon width={14} height={14} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
+                )}
+                {isMicrosoft && (account.capes || []).length > 0 && (
+                  <>
+                    <h3 className="settings-block-label" style={{ margin: '22px 0 8px' }}>Плащи лицензии</h3>
+                    <div className="skins-grid">
+                      {account.capes.map((c) => (
+                        <div
+                          key={c.id}
+                          className={`skins-card ${!customCapeId && activeCape?.id === c.id ? 'active' : ''} ${capeBusy ? 'disabled' : ''}`}
+                          onClick={() => !capeBusy && applyMojangCape(c)}
+                          title="Надеть этот плащ (он применится к профилю Microsoft)"
+                        >
+                          {!customCapeId && activeCape?.id === c.id && <span className="skins-worn-badge">Надет</span>}
+                          <CapeThumb cape={c} />
+                          <div className="skins-card-name">{c.alias || 'Плащ'}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
+                {isMicrosoft && (
+                  <p className="settings-block-hint">Наш плащ видят игроки с лаунчером Eternal (и вы сами в своей игре); плащ лицензии остаётся на профиле — его видят остальные игроки. Отключается в Настройках: «Плащи Eternal на лицензии».</p>
+                )}
+              </>
+            ) : skins.length === 0 ? (
+              <div className="empty-state"><p>Библиотека скинов пуста. Добавьте PNG-файл скина (64×64) — режим Classic/Slim определится автоматически.</p></div>
+            ) : (
+              <div className="skins-grid">
+                {visibleSkins.map((s) => (
+                  <div
+                    key={s.id}
+                    className={`skins-card ${selected === s.id ? 'active' : ''} ${!account ? 'disabled' : ''}`}
+                    onClick={() => account && handleCardClick(s)}
+                    title={
+                      !account ? 'Войдите в аккаунт, чтобы работать со скинами'
+                        : account.type === 'microsoft' ? 'Нажмите, чтобы применить этот скин'
+                          : 'Нажмите, чтобы надеть этот скин (применится при следующем запуске сборки)'
+                    }
+                  >
+                    {wornId === s.id && <span className="skins-worn-badge">Надет</span>}
+                    <SkinThumbnail src={s.dataUrl} variant={s.variant} size={240} />
+                    <div className="skins-card-name">{s.name}</div>
+                    <button className="skins-variant-toggle" onClick={(e) => handleToggleVariant(s, e)} title="Переключить Classic/Slim">
+                      {s.variant === 'slim' ? 'Slim' : 'Classic'}
+                    </button>
+                    <button className="icon-btn danger skins-card-delete" onClick={(e) => handleDelete(s.id, e)}>
+                      <TrashIcon width={14} height={14} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 

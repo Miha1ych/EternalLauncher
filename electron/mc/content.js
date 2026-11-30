@@ -9,6 +9,15 @@ const { safeFileName } = require('./safe');
 
 const KIND_DIRS = { mod: 'mods', shader: 'shaderpacks', resourcepack: 'resourcepacks' };
 const KIND_EXT = { mod: '.jar', shader: '.zip', resourcepack: '.zip' };
+const cacheKey = (kind, filename) => kind === 'mod' ? filename : `${kind}:${filename}`;
+
+function cacheEntryKey(cache, kind, filename, gameDir) {
+  const key = cacheKey(kind, filename);
+  if (kind === 'mod' || cache[key] || !cache[filename]) return key;
+  // Older ZIP metadata has no type. Reuse it only if its filename identifies one file.
+  const otherKind = kind === 'shader' ? 'resourcepack' : 'shader';
+  return fs.existsSync(path.join(gameDir, KIND_DIRS[otherKind], filename)) ? key : filename;
+}
 
 function cachePath(instanceId) {
   return path.join(paths.instanceDir(instanceId), 'content-cache.json');
@@ -32,9 +41,9 @@ function saveCache(instanceId, cache) {
 // CurseForge that *also* happens to be byte-identical to a Modrinth upload
 // (common when an author dual-publishes the same build) would otherwise get
 // mislabeled "MR", and a CurseForge-only file would show no badge at all.
-function recordResolved(instanceId, filename, resolved) {
+function recordResolved(instanceId, filename, resolved, kind = 'mod') {
   const cache = loadCache(instanceId);
-  cache[filename] = { ...(cache[filename] || {}), resolved };
+  cache[cacheKey(kind, filename)] = { resolved };
   saveCache(instanceId, cache);
 }
 
@@ -53,13 +62,14 @@ function baseName(filename) {
 }
 
 async function scanKind(instanceId, kind) {
-  const dir = path.join(paths.instanceGameDir(instanceId), KIND_DIRS[kind]);
+  const gameDir = paths.knownInstanceGameDir(instanceId);
+  const dir = path.join(gameDir, KIND_DIRS[kind]);
   fs.mkdirSync(dir, { recursive: true });
   const ext = KIND_EXT[kind];
   const entries = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => {
     if (!e.isFile()) return false;
     const b = baseName(e.name);
-    if (b === 'EternalLauncher-hearts.zip' || b === 'EternalLauncher-skin.zip') return false; // the launcher's own packs (hearts / offline skin)
+    if (/^EternalLauncher-(hearts|skin)\.zip$/i.test(b)) return false; // the launcher's own packs (hearts / offline skin)
     return b.toLowerCase().endsWith(ext);
   });
 
@@ -71,12 +81,14 @@ async function scanKind(instanceId, kind) {
     const filePath = path.join(dir, entry.name);
     const stat = fs.statSync(filePath);
     const fingerprint = `${stat.size}:${stat.mtimeMs}`;
-    const cached = cache[entry.name];
+    const storedKey = cacheEntryKey(cache, kind, entry.name, gameDir);
+    const key = cacheKey(kind, entry.name);
+    const cached = cache[storedKey];
     let sha1 = cached && cached.fingerprint === fingerprint ? cached.sha1 : null;
-    if (!sha1) {
-      sha1 = await sha1File(filePath);
-      cache[entry.name] = { ...(cache[entry.name] || {}), fingerprint, sha1 };
-    }
+    if (!sha1) sha1 = await sha1File(filePath);
+    const resolved = !cached?.sha1 || cached.sha1 === sha1 ? cached?.resolved || null : null;
+    cache[key] = { fingerprint, sha1, resolved };
+    if (storedKey !== key) delete cache[storedKey];
     const item = {
       filename: entry.name,
       displayName: baseName(entry.name),
@@ -84,7 +96,7 @@ async function scanKind(instanceId, kind) {
       enabled: !entry.name.endsWith('.disabled'),
       size: stat.size,
       sha1,
-      resolved: cache[entry.name].resolved || null,
+      resolved,
     };
     items.push(item);
     // Re-resolve unresolved items, and also items resolved by an older
@@ -101,9 +113,10 @@ async function scanKind(instanceId, kind) {
       const resolvedMap = await lookupModrinthHashes(toResolve.map((t) => t.sha1));
       for (const t of toResolve) {
         const info = resolvedMap[t.sha1];
-        if (info) {
+        if (info && (!info.kind || info.kind === kind)) {
           t.item.resolved = info;
-          cache[t.item.filename] = { ...cache[t.item.filename], resolved: info };
+          const key = cacheKey(kind, t.item.filename);
+          cache[key] = { ...cache[key], resolved: info };
         }
       }
     } catch {
@@ -135,6 +148,7 @@ async function lookupModrinthHashes(hashes) {
     out[hash] = {
       platform: 'modrinth',
       projectId: version.project_id,
+      kind: project?.project_type,
       versionId: version.id,
       versionNumber: version.version_number,
       title: project ? project.title : version.name,
@@ -187,20 +201,28 @@ async function listContent(instanceId) {
 
 function kindDir(instanceId, kind) {
   if (!KIND_DIRS[kind]) throw new Error('Неизвестный тип контента');
-  return path.join(paths.instanceGameDir(instanceId), KIND_DIRS[kind]);
+  return path.join(paths.knownInstanceGameDir(instanceId), KIND_DIRS[kind]);
+}
+
+// A file name from the window must BE a bare name: safeFileName quietly keeps only the last part of "../../x.jar", and the rest of
+// the name is used as is below (the ".disabled" rename target), which moved a file out of mods/.
+function ownFileName(filename) {
+  if (typeof filename !== 'string' || safeFileName(filename) !== filename) throw new Error('Недопустимое имя файла');
+  return filename;
 }
 
 async function toggleContent(instanceId, filename, kind) {
   const dir = kindDir(instanceId, kind);
-  const from = path.join(dir, safeFileName(filename));
+  const from = path.join(dir, ownFileName(filename));
   const enabled = filename.endsWith('.disabled');
   const to = enabled ? path.join(dir, baseName(filename)) : path.join(dir, `${filename}.disabled`);
+  const cache = loadCache(instanceId);
+  const storedKey = cacheEntryKey(cache, kind, filename, path.dirname(dir));
   fs.renameSync(from, to);
 
-  const cache = loadCache(instanceId);
-  if (cache[filename]) {
-    cache[path.basename(to)] = cache[filename];
-    if (path.basename(to) !== filename) delete cache[filename];
+  if (cache[storedKey]) {
+    cache[cacheKey(kind, path.basename(to))] = cache[storedKey];
+    delete cache[storedKey];
     saveCache(instanceId, cache);
   }
   return path.basename(to);
@@ -208,9 +230,9 @@ async function toggleContent(instanceId, filename, kind) {
 
 function deleteContent(instanceId, filename, kind) {
   const dir = kindDir(instanceId, kind);
-  fs.rmSync(path.join(dir, safeFileName(filename)), { force: true });
+  fs.rmSync(path.join(dir, ownFileName(filename)), { force: true });
   const cache = loadCache(instanceId);
-  delete cache[filename];
+  delete cache[cacheEntryKey(cache, kind, filename, path.dirname(dir))];
   saveCache(instanceId, cache);
 }
 
@@ -225,7 +247,7 @@ async function addContentFiles(instanceId, kind, win) {
     properties: ['openFile', 'multiSelections'],
   });
   if (result.canceled) return [];
-  const dir = path.join(paths.instanceGameDir(instanceId), KIND_DIRS[kind]);
+  const dir = kindDir(instanceId, kind);
   fs.mkdirSync(dir, { recursive: true });
   const added = [];
   for (const src of result.filePaths) {
@@ -254,11 +276,16 @@ function detectKindFromFile(filePath) {
   }
 }
 
-// Copies already-on-disk files (e.g. dropped from the OS file explorer)
-// into the right content folder. `kind` forces every file into that
+// Copies files dropped from the OS file explorer into the right content folder. `kind` forces every file into that
 // bucket (used when a specific tab is active); pass null to auto-detect
 // each file individually (used from the "all" view / mixed drops).
+// The paths come from the preload, which takes them from the dropped File objects itself (preload.js droppedPaths): the page can't
+// name an arbitrary file on the disk (or on \\host\share) to be read and copied.
 function addContentFilePaths(instanceId, filePaths, kind) {
+  if (!Array.isArray(filePaths) || filePaths.length > 500 || !filePaths.every((s) => typeof s === 'string' && path.isAbsolute(s))) {
+    throw new Error('Некорректный список файлов');
+  }
+  if (kind != null && !KIND_DIRS[kind]) throw new Error('Неизвестный тип контента');
   const added = [];
   const skipped = [];
   for (const src of filePaths) {
@@ -267,7 +294,7 @@ function addContentFilePaths(instanceId, filePaths, kind) {
       skipped.push(path.basename(src));
       continue;
     }
-    const dir = path.join(paths.instanceGameDir(instanceId), KIND_DIRS[resolvedKind]);
+    const dir = kindDir(instanceId, resolvedKind);
     fs.mkdirSync(dir, { recursive: true });
     const dest = path.join(dir, path.basename(src));
     fs.copyFileSync(src, dest);
@@ -282,7 +309,7 @@ async function checkContentUpdate(instanceId, item, mcVersion, loader) {
   if (!res.ok) return null;
   const versions = await res.json();
   const candidate = versions.find(
-    (v) => v.game_versions.includes(mcVersion) && (item.kind === 'shader' || v.loaders.includes(loader))
+    (v) => v.game_versions.includes(mcVersion) && (item.kind !== 'mod' || v.loaders.includes(loader))
   );
   if (!candidate || candidate.id === item.resolved.versionId) return null;
   return {
@@ -308,8 +335,8 @@ async function applyContentUpdate(instanceId, item, update) {
   if (oldPath !== newPath) fs.rmSync(oldPath, { force: true });
 
   const cache = loadCache(instanceId);
-  delete cache[item.filename];
-  cache[newFilename] = {
+  delete cache[cacheEntryKey(cache, item.kind, item.filename, path.dirname(dir))];
+  cache[cacheKey(item.kind, newFilename)] = {
     sha1: update.file.hashes?.sha1,
     fingerprint: null,
     resolved: {

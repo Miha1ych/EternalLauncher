@@ -268,6 +268,9 @@ function ensureLauncherProfiles(targetDir) {
   }, null, 2));
 }
 
+// A normal install takes 1-5 minutes (it downloads libraries and patches the game); 15 leaves room for a slow connection.
+const INSTALLER_TIMEOUT_MS = 15 * 60 * 1000;
+
 function runInstaller(javaPath, installerPath, targetDir, onLine) {
   ensureLauncherProfiles(targetDir);
   return new Promise((resolve, reject) => {
@@ -287,9 +290,14 @@ function runInstaller(javaPath, installerPath, targetDir, onLine) {
     };
     child.stdout.on('data', onData);
     child.stderr.on('data', onData);
-    child.on('error', reject);
+    // A hung installer (a library download that never ends, a stuck processor) used to keep the launch "preparing" forever.
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill(); }, INSTALLER_TIMEOUT_MS);
+    child.on('error', (err) => { clearTimeout(timer); reject(err); });
     child.on('exit', (code) => {
-      if (code === 0) resolve();
+      clearTimeout(timer);
+      if (timedOut) reject(new Error(`Установщик ${path.basename(installerPath)} не закончил работу за ${INSTALLER_TIMEOUT_MS / 60000} минут и был остановлен. Проверьте интернет и повторите:\n${output.slice(-2000)}`));
+      else if (code === 0) resolve();
       else reject(new Error(`Установщик ${path.basename(installerPath)} завершился с ошибкой (код ${code}):\n${output.slice(-2000)}`));
     });
   });

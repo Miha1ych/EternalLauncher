@@ -26,7 +26,9 @@ export default function HomeLayoutChoice({ onChoose }) {
               </div>
               <div className="lc-row" style={{ flex: 'none', height: 26 }}><span className="lc-block lc-grow" /><span className="lc-block hot" style={{ width: 70 }} /></div>
             </div>
-            <div className="hlc-name">Игровой</div>
+            <div className="hlc-name">
+              Игровой <span className="hlc-recommendation">Рекомендуем</span>
+            </div>
             <div className="hlc-desc">Ваш персонаж, быстрые карточки и большая кнопка «Играть» для последней сборки</div>
           </button>
 
@@ -40,8 +42,6 @@ export default function HomeLayoutChoice({ onChoose }) {
             <div className="hlc-desc">Сетка всех сборок, недавние миры и серверы, боковая панель слева</div>
           </button>
         </div>
-
-        <button type="button" className="hlc-skip" onClick={() => onChoose('library')}>Пока оставить по умолчанию</button>
       </div>
     </div>
   );

@@ -1,17 +1,16 @@
-// Кнопка Premium — просто золотая пиксельная звезда (открывает окно Premium) и ник с выбранным цветом.
-import { openPremium, usePremium, nickStyle } from '../utils/usePremium.js';
+import { usePremium, nickStyle } from '../utils/usePremium.js';
 import starPng from '../assets/pixel/star_x8.png';
 
 // variant: 'side' (боковая панель) | 'pill' (главный экран, настройки)
-export default function PremiumButton({ variant = 'pill', className = '' }) {
-  const p = usePremium();
+export default function PremiumButton({ variant = 'pill', selected = false, onNavigate }) {
   return (
     <button
       type="button"
-      className={`pm-star ${variant} ${p.active ? 'active' : ''} ${className}`}
-      onClick={openPremium}
-      title={p.active ? 'Premium: подписка активна' : 'Что даёт Премиум'}
-      aria-label="Premium"
+      className={variant === 'side' ? `sidebar-icon pm-star ${selected ? 'active' : ''}` : 'pm-star pill'}
+      onClick={() => onNavigate('premium')}
+      title="Премиум"
+      aria-label="Премиум"
+      aria-current={selected ? 'page' : undefined}
     >
       <img src={starPng} alt="" />
     </button>

@@ -5,18 +5,36 @@
 //   string -> string       list -> array        compound -> object
 //   byte/int/long array -> Buffer (raw big-endian bytes)
 
+// Minimum encoded size of one list element, to reject a list whose declared length cannot fit the buffer.
+const MIN_ELEMENT_SIZE = { 1: 1, 2: 2, 3: 4, 4: 8, 5: 4, 6: 8, 7: 4, 8: 2, 9: 5, 10: 1, 11: 4, 12: 4 };
+// Real chunks nest a few dozen levels; the cap only stops a stack-overflow bomb.
+const MAX_DEPTH = 512;
+
 function readNbt(buf) {
   let p = 0;
+
+  // Array payload of `n` elements of `size` bytes. A negative n would move p backwards (endless loop on
+  // a hostile file) and a huge n would run past the data, so both throw.
+  function readArray(size) {
+    const n = buf.readInt32BE(p);
+    p += 4;
+    if (n < 0 || n * size > buf.length - p) throw new Error('NBT: bad array length');
+    const v = buf.subarray(p, p + n * size);
+    p += n * size;
+    return v;
+  }
 
   function readString() {
     const len = buf.readUInt16BE(p);
     p += 2;
+    if (len > buf.length - p) throw new Error('NBT: unexpected end of data');
     const s = buf.toString('utf8', p, p + len);
     p += len;
     return s;
   }
 
-  function readPayload(type) {
+  function readPayload(type, depth) {
+    if (depth > MAX_DEPTH) throw new Error('NBT: nesting too deep');
     switch (type) {
       case 1: { const v = buf.readInt8(p); p += 1; return v; }
       case 2: { const v = buf.readInt16BE(p); p += 2; return v; }
@@ -24,14 +42,17 @@ function readNbt(buf) {
       case 4: { const v = buf.readInt32BE(p) * 4294967296 + buf.readUInt32BE(p + 4); p += 8; return v; }
       case 5: { const v = buf.readFloatBE(p); p += 4; return v; }
       case 6: { const v = buf.readDoubleBE(p); p += 8; return v; }
-      case 7: { const n = buf.readInt32BE(p); p += 4; const v = buf.subarray(p, p + n); p += n; return v; }
+      case 7: return readArray(1);
       case 8: return readString();
       case 9: {
         const itemType = buf.readInt8(p);
         const n = buf.readInt32BE(p + 1);
         p += 5;
-        const out = new Array(Math.max(0, n));
-        for (let i = 0; i < n; i++) out[i] = readPayload(itemType);
+        if (n <= 0) return [];
+        const minSize = MIN_ELEMENT_SIZE[itemType];
+        if (!minSize || n * minSize > buf.length - p) throw new Error('NBT: bad list length');
+        const out = new Array(n);
+        for (let i = 0; i < n; i++) out[i] = readPayload(itemType, depth + 1);
         return out;
       }
       case 10: {
@@ -41,12 +62,12 @@ function readNbt(buf) {
           p += 1;
           if (t === 0) break;
           const name = readString();
-          obj[name] = readPayload(t);
+          obj[name] = readPayload(t, depth + 1);
         }
         return obj;
       }
-      case 11: { const n = buf.readInt32BE(p); p += 4; const v = buf.subarray(p, p + n * 4); p += n * 4; return v; }
-      case 12: { const n = buf.readInt32BE(p); p += 4; const v = buf.subarray(p, p + n * 8); p += n * 8; return v; }
+      case 11: return readArray(4);
+      case 12: return readArray(8);
       default: throw new Error(`Unknown NBT tag ${type}`);
     }
   }
@@ -55,7 +76,7 @@ function readNbt(buf) {
   p += 1;
   if (rootType !== 10) throw new Error('NBT root is not a compound');
   readString(); // root name
-  return readPayload(10);
+  return readPayload(10, 0);
 }
 
 // Reads `len` (<= 32) bits starting at bit `start` (0 = least significant) of

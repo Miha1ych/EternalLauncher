@@ -21,6 +21,7 @@ const CLASS_SHADER = 6552;
 const CLASS_BY_TYPE = {
   mod: CLASS_MOD, modpack: CLASS_MODPACK, resourcepack: CLASS_RESOURCEPACK, shader: CLASS_SHADER,
 };
+const TYPE_BY_CLASS = Object.fromEntries(Object.entries(CLASS_BY_TYPE).map(([type, id]) => [id, type]));
 
 const MOD_LOADER_TYPE = { fabric: 4, forge: 1, quilt: 5, neoforge: 6 };
 
@@ -118,6 +119,7 @@ function normalizeSearchHit(mod) {
   return {
     platform: 'curseforge',
     project_id: String(mod.id),
+    kind: TYPE_BY_CLASS[mod.classId],
     title: mod.name,
     description: mod.summary,
     icon_url: mod.logo?.url || null,
@@ -227,6 +229,17 @@ async function getFilesBulk(apiKey, fileIds) {
   return data.data;
 }
 
+// classId of each project (mod / resource pack / shader), one request for all: decides the folder a pack's file goes to.
+async function getModClasses(apiKey, modIds) {
+  if (!modIds.length) return new Map();
+  const data = await cfFetch(apiKey, '/mods', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ modIds }),
+  });
+  return new Map((data.data || []).map((m) => [Number(m.id), Number(m.classId)]));
+}
+
 function fileDownloadUrl(file) {
   if (file.downloadUrl) return file.downloadUrl;
   // Fallback CDN pattern used when the mod author disabled the API download URL.
@@ -243,6 +256,34 @@ function fileGameVersions(file) {
 }
 
 const KIND_DIRS = { mod: 'mods', shader: 'shaderpacks', resourcepack: 'resourcepacks' };
+const CLASS_DIRS = { [CLASS_RESOURCEPACK]: 'resourcepacks', [CLASS_SHADER]: 'shaderpacks' };
+
+// The download tasks of a pack's manifest.json. manifestFiles: [{ projectID, fileID, required }]; files: what /mods/files returned;
+// classByMod: projectID -> classId (getModClasses; empty when that request failed - everything then goes to mods/ as before).
+//  - every listed file must have come back: one that did not (removed from CurseForge, hidden by its author) used to vanish silently and
+//    the pack crashed later with "missing mod"; now the install stops and names it;
+//  - required: false is an optional file the pack ships switched off: written as <name>.disabled, the way the CurseForge app does;
+//  - resource packs and shaders go to their own folders (in mods/ the loader tries to read them as mods).
+function planManifestFiles(manifestFiles, files, classByMod, gameDir) {
+  const byId = new Map(files.map((f) => [Number(f.id), f]));
+  const missing = manifestFiles.filter((m) => !byId.has(Number(m.fileID)));
+  if (missing.length) {
+    const list = missing.slice(0, 10).map((m) => `проект ${m.projectID}, файл ${m.fileID}`).join('; ');
+    throw new Error(`CurseForge не отдал ${missing.length} файл(ов) сборки: ${list}${missing.length > 10 ? '…' : ''}. Возможно, их удалили или автор запретил скачивание.`);
+  }
+  return manifestFiles.map((m) => {
+    const f = byId.get(Number(m.fileID));
+    const classId = classByMod.get(Number(f.modId ?? m.projectID));
+    const name = safeFileName(f.fileName) + (m.required === false ? '.disabled' : '');
+    return {
+      url: fileDownloadUrl(f),
+      dest: path.join(gameDir, CLASS_DIRS[classId] || 'mods', name),
+      size: f.fileLength,
+      sha1: cfSha1(f),
+      label: f.fileName,
+    };
+  });
+}
 
 // CurseForge lists hashes per file; algo 1 is SHA-1.
 function cfSha1(file) {
@@ -286,7 +327,7 @@ async function installFromCurseManifestZip(zip, apiKey, onProgress, control, exi
   const report = (stage, extra) => onProgress && onProgress({ stage, ...extra });
   const manifestEntry = zip.getEntry('manifest.json');
   if (!manifestEntry) throw new Error('Некорректная сборка: нет manifest.json');
-  const manifest = JSON.parse(zip.readAsText(manifestEntry));
+  const manifest = JSON.parse(await zip.readAsText(manifestEntry));
 
   const mcVersion = manifest.minecraft?.version;
   if (!mcVersion) throw new Error('В сборке не указана версия Minecraft');
@@ -304,16 +345,15 @@ async function installFromCurseManifestZip(zip, apiKey, onProgress, control, exi
     control, onProgress: (p) => report('extract-overrides', p),
   });
 
-  const fileIds = (manifest.files || []).map((f) => f.fileID);
+  const manifestFiles = (manifest.files || []).filter((f) => f && Number.isFinite(Number(f.fileID)));
+  const fileIds = manifestFiles.map((f) => f.fileID);
   report('download-files', { total: fileIds.length });
   const files = fileIds.length ? await getFilesBulk(apiKey, fileIds) : [];
-  const tasks = files.map((f) => ({
-    url: fileDownloadUrl(f),
-    dest: path.join(gameDir, 'mods', safeFileName(f.fileName)),
-    size: f.fileLength,
-    sha1: cfSha1(f),
-    label: f.fileName,
-  }));
+  let classByMod = new Map();
+  try {
+    classByMod = await getModClasses(apiKey, [...new Set(manifestFiles.map((f) => Number(f.projectID)).filter(Number.isFinite))]);
+  } catch { /* not known: everything goes to mods/ as before - the pack still installs */ }
+  const tasks = planManifestFiles(manifestFiles, files, classByMod, gameDir);
   await downloadAll(tasks, { concurrency: 8, onProgress: (p) => report('download-files', p), control });
 
   const manifestPath = path.join(paths.instanceDir(id), 'pack-manifest.json');
@@ -332,18 +372,24 @@ async function installFromCurseManifestZip(zip, apiKey, onProgress, control, exi
   };
 }
 
-// Newest file for this mod (any release type) — used both to check whether a
-// newer pack version exists and, if so, to install it.
-async function latestFile(apiKey, projectId) {
-  const files = await getModFiles(apiKey, projectId, {});
-  if (!files.length) return null;
-  return [...files].sort((a, b) => new Date(b.fileDate) - new Date(a.fileDate))[0];
+// Which pack file is an update for the installed one: the newest RELEASE (releaseType 1; betas and alphas are not offered) for the same
+// Minecraft, newer than the installed file. It used to be the newest file of any kind, so an update could be a beta or a pack for another
+// game version that the build's worlds and mods do not survive. mcVersion: the instance's Minecraft; without it, the versions of the
+// installed file. -> file or null.
+function pickPackUpdate(files, currentVersionId, mcVersion) {
+  const current = files.find((f) => String(f.id) === String(currentVersionId));
+  const games = mcVersion ? [String(mcVersion)] : (current ? fileGameVersions(current) : []);
+  const candidates = files.filter((f) => f.releaseType === 1
+    && (!games.length || fileGameVersions(f).some((g) => games.includes(g)))
+    && (!current || new Date(f.fileDate) > new Date(current.fileDate)));
+  const latest = candidates.sort((a, b) => new Date(b.fileDate) - new Date(a.fileDate))[0];
+  return latest && String(latest.id) !== String(currentVersionId) ? latest : null;
 }
 
-async function checkPackUpdate(apiKey, projectId, currentVersionId) {
-  const latest = await latestFile(apiKey, projectId);
-  if (!latest || String(latest.id) === String(currentVersionId)) return null;
-  return latest;
+// opts.mcVersion: the instance's Minecraft version (optional; see pickPackUpdate)
+async function checkPackUpdate(apiKey, projectId, currentVersionId, { mcVersion } = {}) {
+  const files = await getModFiles(apiKey, projectId, mcVersion ? { gameVersion: mcVersion } : {});
+  return pickPackUpdate(files || [], currentVersionId, mcVersion);
 }
 
 // Re-installs a modpack instance in place to a different (usually newer)
@@ -410,12 +456,12 @@ async function installModpack({ apiKey, project, file, onProgress, control }) {
 // ("Импортировать" — no CurseForge project/file metadata to draw a name or
 // icon from, so those fall back to the manifest's own name and no icon).
 async function installModpackFromLocalZip({
-  apiKey, filePath, onProgress, control, zip: preloaded,
+  apiKey, filePath, onProgress, control, zip,
 }) {
   let result;
   try {
-    const zip = preloaded || new AdmZip(await fs.promises.readFile(filePath));
     result = await installFromCurseManifestZip(zip, apiKey, onProgress, control);
+    await control?.gate();
   } catch (err) {
     // Cancelled or failed (bad pack, no network…): don't leave a half-built folder behind.
     await discardPartialInstall(control?.instanceId);
@@ -439,6 +485,8 @@ module.exports = {
   getMod,
   getModDetails,
   checkPackUpdate,
+  pickPackUpdate,
+  planManifestFiles,
   updatePack,
   getModDescription,
   getFileChangelog,

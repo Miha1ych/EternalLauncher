@@ -7,6 +7,7 @@ import { attachBreasts } from '../utils/breasts.js';
 import { GENDER_CHANGED } from '../utils/useGenderLook.js';
 import { attachFreshEyes } from '../utils/freshEyes.js';
 import { readFreshLook } from '../utils/useFreshLook.js';
+import { disposeViewer } from '../utils/disposeViewer.js';
 
 // Живой предпросмотр: персонаж с текущим скином и настройками из окна (до сохранения), его можно крутить мышью
 const BASE_Y = -7; // the camera looks at the middle of the whole figure; this moves the head and the chest into that spot
@@ -35,13 +36,19 @@ function Preview({ skinUrl, skinVariant, settings, jumpRef }) {
     if (jumpRef) jumpRef.current = () => ctrl.jump();
     const eyes = attachFreshEyes(viewer); // глаза Fresh Moves, если они есть в скине (как на главном экране)
     eyes.update(readFreshLook());
-    return () => { if (jumpRef) jumpRef.current = null; eyes.dispose(); ctrl.dispose(); breastsRef.current = null; viewer.dispose(); viewerRef.current = null; };
+    return () => { if (jumpRef) jumpRef.current = null; eyes.dispose(); ctrl.dispose(); breastsRef.current = null; disposeViewer(viewer); viewerRef.current = null; };
   }, []);
 
+  // Загрузки скина идут по очереди, устаревшая пропускается (медленный ответ не ложится поверх нового скина)
+  const skinLoadRef = useRef(Promise.resolve());
   useEffect(() => {
     const viewer = viewerRef.current;
-    if (!viewer || !skinUrl) return;
-    viewer.loadSkin(skinUrl, { model: skinVariant === 'slim' ? 'slim' : 'default' }).catch(() => {});
+    if (!viewer || !skinUrl) return undefined;
+    let alive = true;
+    skinLoadRef.current = skinLoadRef.current.then(() => (alive
+      ? viewer.loadSkin(skinUrl, { model: skinVariant === 'slim' ? 'slim' : 'default' }).catch(() => {})
+      : undefined));
+    return () => { alive = false; };
   }, [skinUrl, skinVariant]);
 
   useEffect(() => { breastsRef.current?.update(settings); }, [settings]);

@@ -10,16 +10,20 @@ const { siteFetch } = require('./siteFetch');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { pipeline } = require('node:stream/promises');
 const { spawn } = require('child_process');
 const publicKeyPem = require('../updatePublicKey');
 const { FEED_URL } = require('../updateConfig');
 const { signedMessage, compareVersions, validateManifest } = require('./updateFormat');
+const { fetchDownloadResponse, downloadChunks } = require('./download');
 
 const publicKey = crypto.createPublicKey(publicKeyPem);
 let ready = null; // { manifest, file } once an installer is downloaded and verified
 let downloading = null;
 
 function feedUrl(override) {
+  // The configured feed distributes Windows NSIS installers only. Tests can supply a local feed.
+  if (process.platform !== 'win32' && !override) return null;
   const url = String(override || FEED_URL || '').trim();
   if (!url) return null;
   let u;
@@ -87,66 +91,76 @@ function download(override, onProgress) {
       if (ready && ready.manifest.sha256 === manifest.sha256 && fs.existsSync(ready.file)) return { ok: true, version: manifest.version };
 
       const dir = updatesDir();
+      ready = null;
       for (const f of fs.readdirSync(dir)) fs.rmSync(path.join(dir, f), { force: true }); // earlier leftovers
       const file = path.join(dir, manifest.file);
       const part = `${file}.part`;
       const url = new URL(manifest.file, feed); // the installer must sit next to latest.json
 
-      const res = await siteFetch(url, () => ({ headers: { 'User-Agent': `EternalLauncher/${app.getVersion()}` } }));
+      const res = await fetchDownloadResponse((signal) => siteFetch(url, () => ({ signal, headers: { 'User-Agent': `EternalLauncher/${app.getVersion()}` } })));
       if (!res.ok) throw new Error(`Не удалось скачать обновление (${res.status})`);
       const hash = crypto.createHash('sha256');
-      const out = fs.createWriteStream(part);
       let loaded = 0;
       let lastReport = 0;
       try {
-        const reader = res.body.getReader();
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          loaded += value.length;
-          if (loaded > manifest.size) throw new Error('Файл больше, чем заявлено в latest.json');
-          hash.update(value);
-          if (!out.write(value)) await new Promise((r) => out.once('drain', r));
-          const now = Date.now();
-          if (onProgress && now - lastReport > 150) { lastReport = now; onProgress({ loaded, total: manifest.size }); }
+        await pipeline(async function* ({ signal }) {
+          for await (const value of downloadChunks(res, url, signal)) {
+            loaded += value.length;
+            if (loaded > manifest.size) throw new Error('Файл больше, чем заявлено в latest.json');
+            hash.update(value);
+            const now = Date.now();
+            if (onProgress && now - lastReport > 150) { lastReport = now; onProgress({ loaded, total: manifest.size }); }
+            yield value;
+          }
+        }, fs.createWriteStream(part));
+        if (loaded !== manifest.size || hash.digest('hex') !== manifest.sha256) {
+          throw new Error('Скачанный файл повреждён или подменён (не совпала контрольная сумма). Установка отменена.');
         }
-        await new Promise((resolve, reject) => { out.end((err) => (err ? reject(err) : resolve())); });
+        await fs.promises.rename(part, file);
       } catch (err) {
-        out.destroy();
-        fs.rmSync(part, { force: true });
+        await fs.promises.rm(part, { force: true });
         throw err;
       }
-      if (loaded !== manifest.size || hash.digest('hex') !== manifest.sha256) {
-        fs.rmSync(part, { force: true });
-        throw new Error('Скачанный файл повреждён или подменён (не совпала контрольная сумма). Установка отменена.');
-      }
-      fs.renameSync(part, file);
       ready = { manifest, file };
       onProgress?.({ loaded, total: manifest.size });
       return { ok: true, version: manifest.version };
     } catch (err) {
       return { ok: false, error: err.message };
-    } finally {
-      downloading = null;
     }
-  })();
+  })().finally(() => { downloading = null; });
   return downloading;
+}
+
+// Resolves on 'spawn' (the process exists), rejects on 'error'. An 'error' after 'spawn' still needs a listener, or it would be uncaught.
+function startDetached(file, args, spawnImpl = spawn) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawnImpl(file, args, { detached: true, stdio: 'ignore' });
+    } catch (err) { reject(err); return; }
+    child.once('error', (err) => reject(new Error(`Не удалось запустить установщик обновления: ${err.message}`)));
+    child.once('spawn', () => { child.unref(); resolve(); });
+  });
 }
 
 // Runs the downloaded installer and quits so it can replace the files.
 async function install() {
-  if (!ready) return { ok: false, error: 'Обновление ещё не скачано' };
+  if (process.platform !== 'win32') return { ok: false, error: 'Автообновление доступно только на Windows' };
+  const candidate = ready;
+  if (!candidate || downloading) return { ok: false, error: 'Обновление ещё не скачано' };
   if (!app.isPackaged) return { ok: false, error: 'Установка обновлений работает только в установленной версии лаунчера' };
   try {
     // The file sat in a user-writable folder for a while: check it once more right before running it.
-    const st = fs.statSync(ready.file);
-    if (st.size !== ready.manifest.size || (await sha256File(ready.file)) !== ready.manifest.sha256) {
-      ready = null;
+    const st = fs.statSync(candidate.file);
+    if (st.size !== candidate.manifest.size || (await sha256File(candidate.file)) !== candidate.manifest.sha256) {
+      if (ready === candidate) ready = null;
       return { ok: false, error: 'Файл обновления изменился после скачивания — скачайте его заново' };
     }
+    if (ready !== candidate || downloading) return { ok: false, error: 'Обновление ещё не скачано' };
     // /S silent, --updated tells the installer this is an update, --force-run starts the app again afterwards.
-    const child = spawn(ready.file, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore' });
-    child.unref();
+    // The launcher quits only once Windows has really started the installer ('spawn'). A start that fails (antivirus took the file,
+    // no rights, SmartScreen block) comes as 'error': then the launcher stays open and says so, instead of vanishing with nothing updated.
+    await startDetached(candidate.file, ['/S', '--updated', '--force-run']);
     setTimeout(() => app.quit(), 400);
     return { ok: true };
   } catch (err) {

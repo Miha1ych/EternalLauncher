@@ -217,9 +217,10 @@ export default function FilesTab({ instance }) {
   async function handleDrop(e) {
     e.preventDefault();
     setDragging(false);
-    const filePaths = [...e.dataTransfer.files].map((f) => window.api.files.pathFor(f)).filter(Boolean);
-    if (!filePaths.length) return;
-    const res = await window.api.files.copyIn(instance.id, currentPath, filePaths);
+    // The File objects themselves go to the preload: it takes their paths on disk (the page never passes a path).
+    const dropped = [...e.dataTransfer.files];
+    if (!dropped.length) return;
+    const res = await window.api.files.copyInDropped(instance.id, currentPath, dropped);
     if (res.ok) { flash(`Добавлено: ${res.added.length}`); load(); } else setError(res.error);
   }
 

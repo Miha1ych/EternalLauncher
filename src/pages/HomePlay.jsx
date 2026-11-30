@@ -1,5 +1,6 @@
 // Второй вид главного экрана («Игровой»): в центре персонаж активного аккаунта, по бокам быстрые карточки,
 // внизу большая панель «Играть» с последней сборкой. Переключается в Настройки → Интерфейс → Главный экран.
+import { withCapePreviews } from '../utils/capePreviews.js';
 import {
   Suspense, lazy, useEffect, useMemo, useRef, useState,
 } from 'react';
@@ -11,21 +12,24 @@ import {
 import HeartParticles from '../components/HeartParticles.jsx';
 import { usePremium } from '../utils/usePremium.js';
 import { defaultSkinFor } from '../utils/defaultSkin.js';
+import { disposeViewer } from '../utils/disposeViewer.js';
 import HeroScene from '../components/HeroScene.jsx';
 import RecapBanner from '../components/RecapBanner.jsx';
 import PremiumButton, { NickText } from '../components/PremiumButton.jsx';
+import NewsButton from '../components/NewsButton.jsx';
 import { useSkinReactions } from '../utils/useSkinReactions.js';
+import { useCapePreview } from '../utils/useCapePreview.js';
 import { attachBreasts } from '../utils/breasts.js';
 import { useGenderLook } from '../utils/useGenderLook.js';
 import { attachFreshEyes } from '../utils/freshEyes.js';
 import { useFreshLook } from '../utils/useFreshLook.js';
 import libraryPng from '../assets/pixel/library.png';
-import skinsPng from '../assets/pixel/skins.png';
-import capesPng from '../assets/pixel/capes.png';
+import hangerPng from '../assets/pixel/hanger.png';
 import searchPng from '../assets/pixel/search.png';
 import screenshotsPng from '../assets/pixel/screenshots.png';
 import statsPng from '../assets/pixel/stats.png';
 import settingsPng from '../assets/pixel/settings.png';
+import serverPng from '../assets/pixel/server.png';
 import { formatDuration, formatRelativeDate } from '../api/modrinth.js';
 import { stageLabel, stagePercent } from '../utils/launchStages.js';
 
@@ -77,15 +81,19 @@ function Hero({ account, onPickSkin }) {
 
   useEffect(() => {
     window.api.skins.list().then(setSkins).catch(() => {});
-    window.api.skins.listCapes().then((r) => setCapes(r?.ok ? r.capes : [])).catch(() => setCapes([]));
+    window.api.skins.listCapes().then((r) => setCapes(r?.ok ? withCapePreviews(r.capes) : [])).catch(() => setCapes([]));
   }, []);
 
   useEffect(() => {
     if (!canvasRef.current || !wrapRef.current) return undefined;
     const box = wrapRef.current.getBoundingClientRect();
     const viewer = new SkinViewer({
-      canvas: canvasRef.current, width: Math.max(220, box.width), height: Math.max(300, box.height), fov: 38, zoom: 1.0,
+      canvas: canvasRef.current, width: Math.max(220, box.width), height: Math.max(300, box.height), fov: 38, zoom: 0.90,
     });
+    // Leave room above the head for both jumps while keeping the feet in frame.
+    viewer.controls.target.y = 1.95;
+    viewer.camera.position.y += viewer.controls.target.y;
+    viewer.controls.update();
     viewer.animation = new IdleAnimation();
     viewer.controls.enableZoom = false;
     viewer.controls.enablePan = false;
@@ -96,7 +104,7 @@ function Hero({ account, onPickSkin }) {
       if (r && r.width > 50 && r.height > 50) viewer.setSize(Math.round(r.width), Math.round(r.height));
     });
     ro.observe(wrapRef.current);
-    return () => { ro.disconnect(); viewer.dispose(); viewerRef.current = null; };
+    return () => { ro.disconnect(); disposeViewer(viewer); viewerRef.current = null; };
   }, []);
 
   // Грудь и пол по настройкам мода Female Gender (из сборки с модом, в которую играли последней): персонаж выглядит так же, как будет в игре
@@ -123,8 +131,7 @@ function Hero({ account, onPickSkin }) {
   }, []);
   useEffect(() => { eyesRef.current?.update(eyesLook); }, [eyesLook]);
 
-  // Те же реакции, что на странице «Скины» (занятия в простое, тык по голове, падение), только без удара по животу.
-  const { handleViewerClick } = useSkinReactions(viewerRef, canvasRef, { belly: false });
+  const { handleViewerClick } = useSkinReactions(viewerRef, canvasRef, { belly: false, idleJump: true });
 
   const worn = account?.type === 'offline' && account.isMain !== false && account.offlineSkinId ? skins.find((s) => s.id === account.offlineSkinId) : null;
   // No skin of its own: one of Minecraft's default characters stands there instead of an empty stage (see utils/defaultSkin.js).
@@ -132,23 +139,25 @@ function Hero({ account, onPickSkin }) {
   const skinUrl = worn ? worn.dataUrl : account?.skinUrl || fallback?.dataUrl || null;
   const variant = worn ? worn.variant : account?.skinUrl ? account?.skinVariant : fallback?.variant;
 
+  // Загрузки скина идут по очереди, устаревшая пропускается: иначе медленный ответ на прежний скин ложился поверх нового.
+  const skinLoadRef = useRef(Promise.resolve());
   useEffect(() => {
     const v = viewerRef.current;
-    if (!v || !skinUrl) return;
-    v.loadSkin(skinUrl, { model: variant === 'slim' ? 'slim' : 'default' }).catch(() => {});
+    if (!v || !skinUrl) return undefined;
+    let alive = true;
+    skinLoadRef.current = skinLoadRef.current.then(() => (alive
+      ? v.loadSkin(skinUrl, { model: variant === 'slim' ? 'slim' : 'default' }).catch(() => {})
+      : undefined));
+    return () => { alive = false; };
   }, [skinUrl, variant]);
 
   // Hearts only when they are put on (Skins -> Particles); a subscription known to be over takes them off as well (the server stops showing them too).
   const premium = usePremium();
   const heartsOn = !!account?.heartsEnabled && !(premium.loaded && premium.ok && !premium.active);
-  const customCape = capes?.find((c) => c.id === account?.customCapeId) || null;
-  const mojangCape = (account?.capes || []).find((c) => c.state === 'ACTIVE') || null;
-  const capeUrl = customCape?.url || (account?.type === 'microsoft' ? mojangCape?.url : null) || null;
-  useEffect(() => {
-    const v = viewerRef.current;
-    if (!v) return;
-    if (capeUrl) v.loadCape(capeUrl).catch(() => {}); else v.loadCape(null);
-  }, [capeUrl]);
+  const customCapeId = account?.customCapeId;
+  const customCape = capes?.find((c) => c.id === customCapeId);
+  const mojangCape = account?.type === 'microsoft' && account.capes?.find((c) => c.state === 'ACTIVE');
+  useCapePreview(viewerRef, customCapeId, customCape?.url, mojangCape?.url);
 
   return (
     <div className="hp-hero" ref={wrapRef}>
@@ -189,7 +198,7 @@ function ShortcutCard({ icon, title, sub, onClick }) {
 }
 
 export default function HomePlay({
-  instances, account, settings, onNavigate, onOpenInstance,
+  instances, account, settings, onNavigate, onOpenInstance, onOpenNews, newsUnread,
   runningIds, preparingIds, crashedIds, launchProgress, onPlayInstance, onStopInstance, onOpenRecap,
 }) {
   const [recent, setRecent] = useState(null); // мировые/серверные «продолжить»
@@ -296,24 +305,30 @@ export default function HomePlay({
         </div>
         <div className="hp-top-actions">
           <RecapBanner variant="pill" onOpen={onOpenRecap} />
-          <PremiumButton />
+          <PremiumButton onNavigate={onNavigate} />
           <button className="hp-settings" onClick={() => onNavigate('settings')} title="Настройки">
             <img src={settingsPng} alt="" />
           </button>
+          <NewsButton variant="play" onOpen={onOpenNews} unread={newsUnread} />
         </div>
       </div>
 
       <div className="hp-stage">
         <div className="hp-side hp-side-left">
           <ShortcutCard icon={libraryPng} title="Библиотека" sub={`${instances.length} ${instances.length === 1 ? 'сборка' : 'сборок'}`} onClick={() => onNavigate('library')} />
-          <ShortcutCard icon={skinsPng} title="Скины" onClick={() => onNavigate('skins')} />
-          <ShortcutCard icon={capesPng} title="Плащи" onClick={() => onNavigate('skins', { view: 'capes' })} />
-          {settings?.showSearchPage !== false && <ShortcutCard icon={searchPng} title="Моды и сборки" sub="Поиск" onClick={() => onNavigate('search')} />}
+          {settings?.showSearchPage !== false && <ShortcutCard icon={searchPng} title="Поиск" sub="Моды и сборки" onClick={() => onNavigate('search')} />}
           <ShortcutCard icon={screenshotsPng} title="Скриншоты" onClick={() => onNavigate('screenshots')} />
+          <ShortcutCard icon={serverPng} title="Наш сервер" sub="DraconicTechnoMagic" onClick={() => onNavigate('myserver')} />
           {settings?.showStatsTab !== false && <ShortcutCard icon={statsPng} title="Статистика" onClick={() => onNavigate('stats')} />}
         </div>
 
-        <Hero account={account} onPickSkin={() => onNavigate('skins')} />
+        <div className="hp-character">
+          <Hero account={account} onPickSkin={() => onNavigate('skins')} />
+          <button type="button" className="hp-card hp-wardrobe" onClick={() => onNavigate('skins')}>
+            <img src={hangerPng} alt="" />
+            <span>Гардероб</span>
+          </button>
+        </div>
 
         <div className="hp-side hp-side-right">
           <div className="hp-card hp-recent">

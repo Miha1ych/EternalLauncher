@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { CloseIcon, SearchIcon } from './Icons.jsx';
 import {
-  FORM_EXTENSIONS, extensionOf, parseConfig, setConfigValue,
+  FORM_EXTENSIONS, extensionOf, parseConfig, setConfigValue, decodeString, encodeString,
 } from '../utils/configParse.js';
 
 const LINE_HEIGHT = 20;
@@ -53,7 +53,7 @@ export default function FileEditorModal({ instanceId, relPath, onClose, onSaved 
       setOriginal(res.content);
       setContent(res.content);
       setMeta({ bom: res.bom, eol: res.eol, size: res.size });
-      if (formCapable && parseConfig(res.content).length >= 3) setMode('form');
+      if (formCapable && parseConfig(res.content, { ext }).length >= 3) setMode('form');
     });
     return () => { cancelled = true; };
   }, [instanceId, relPath]);
@@ -74,7 +74,7 @@ export default function FileEditorModal({ instanceId, relPath, onClose, onSaved 
     }
   }, [content, ext]);
 
-  const formItems = useMemo(() => (mode === 'form' ? parseConfig(content) : []), [mode, content]);
+  const formItems = useMemo(() => (mode === 'form' ? parseConfig(content, { ext }) : []), [mode, content, ext]);
 
   // ---- saving / closing --------------------------------------------------
 
@@ -236,8 +236,8 @@ export default function FileEditorModal({ instanceId, relPath, onClose, onSaved 
       return (
         <input
           className="text-input cfg-input"
-          value={item.value.slice(1, -1)}
-          onChange={(e) => setValue(item, `${quote}${e.target.value}${quote}`)}
+          value={decodeString(item.value)}
+          onChange={(e) => setValue(item, encodeString(e.target.value, quote))}
         />
       );
     }

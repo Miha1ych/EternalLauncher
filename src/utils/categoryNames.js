@@ -108,7 +108,6 @@ const NAMES = {
   'buildings and structures': 'Здания и структуры',
   'world': 'Мир',
   'mobs and creatures': 'Мобы и существа',
-  'gui': 'Интерфейс',
   'audio and sound': 'Звук',
 };
 

@@ -116,8 +116,10 @@ class SqliteFile {
       for (let i = 0; i < cells; i++) {
         let pos = pg.readUInt16BE(h + 8 + i * 2);
         const [size, a] = varint(pg, pos); pos += a;
-        const [, b] = varint(pg, pos); pos += b;
-        yield this.record(this.payload(pg, pos, size));
+        const [rowid, b] = varint(pg, pos); pos += b;
+        const rec = this.record(this.payload(pg, pos, size));
+        rec.rowid = rowid;
+        yield rec;
       }
     } else if (type === 0x05) {
       for (let i = 0; i < cells; i++) {
@@ -131,21 +133,108 @@ class SqliteFile {
   close() { try { fs.closeSync(this.fd); } catch { /* already closed */ } }
 }
 
-function columnNames(sql) {
-  const body = sql.slice(sql.indexOf('(') + 1, sql.lastIndexOf(')'));
+// Drops `-- ...` and `/* ... */` comments that sit outside quoted text.
+function stripSqlComments(sql) {
+  let out = '';
+  let quote = null;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (quote) {
+      out += ch;
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      out += ch;
+    } else if (ch === '[') {
+      quote = ']';
+      out += ch;
+    } else if (ch === '-' && sql[i + 1] === '-') {
+      while (i < sql.length && sql[i] !== '\n') i++;
+      out += '\n';
+    } else if (ch === '/' && sql[i + 1] === '*') {
+      const close = sql.indexOf('*/', i + 2);
+      i = close < 0 ? sql.length : close + 1;
+      out += ' ';
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+// Splits the column list at top-level commas, ignoring commas inside quotes and parentheses.
+function splitColumnDefs(body) {
   const parts = [];
   let depth = 0;
+  let quote = null;
   let cur = '';
   for (const ch of body) {
-    if (ch === '(') depth++;
-    if (ch === ')') depth--;
-    if (ch === ',' && depth === 0) { parts.push(cur); cur = ''; } else cur += ch;
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+    } else if (ch === '[') {
+      quote = ']';
+    } else if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    if (ch === ',' && depth === 0 && !quote) { parts.push(cur); cur = ''; } else cur += ch;
   }
   parts.push(cur);
-  return parts
-    .map((p) => p.trim())
-    .filter((p) => p && !/^(primary|unique|foreign|constraint|check)\b/i.test(p))
-    .map((p) => p.split(/\s+/)[0].replace(/^["'`[]|["'`\]]$/g, ''));
+  return parts.map((p) => p.trim()).filter(Boolean);
+}
+
+// First token of a column definition: a bare word or a quoted identifier ("a b", `a`, [a], 'a').
+function takeName(def) {
+  const open = def[0];
+  const close = { '"': '"', '`': '`', "'": "'", '[': ']' }[open];
+  if (close) {
+    let name = '';
+    for (let i = 1; i < def.length; i++) {
+      if (def[i] === close) {
+        if (def[i + 1] === close && close !== ']') { name += close; i++; continue; }
+        return { name, rest: def.slice(i + 1).trim() };
+      }
+      name += def[i];
+    }
+    return { name, rest: '' };
+  }
+  const m = /^(\S+)\s*(.*)$/s.exec(def);
+  return { name: m[1], rest: m[2] };
+}
+
+// DEFAULT literal of a column definition (number, string, NULL, TRUE/FALSE); expressions such as
+// CURRENT_TIMESTAMP are not evaluated and read as null.
+function defaultOf(rest) {
+  const m = /\bDEFAULT\s+('(?:[^']|'')*'|\(\s*[-+]?\d+(?:\.\d+)?\s*\)|[-+]?\d+(?:\.\d+)?|NULL|TRUE|FALSE)/i.exec(rest);
+  if (!m) return null;
+  const lit = m[1];
+  if (lit[0] === "'") return lit.slice(1, -1).replace(/''/g, "'");
+  if (/^null$/i.test(lit)) return null;
+  if (/^true$/i.test(lit)) return 1;
+  if (/^false$/i.test(lit)) return 0;
+  return Number(lit.replace(/[()\s]/g, ''));
+}
+
+// Column list of a CREATE TABLE: [{ name, rowid, def }]. `rowid` marks an INTEGER PRIMARY KEY, which SQLite
+// stores as the row id and writes into the record as NULL; `def` is the column's DEFAULT, which old rows
+// (written before ALTER TABLE ADD COLUMN) get implicitly because their record is shorter than the column list.
+function parseColumns(sqlText) {
+  const sql = stripSqlComments(sqlText);
+  const body = sql.slice(sql.indexOf('(') + 1, sql.lastIndexOf(')'));
+  const cols = [];
+  let pkColumn = null;
+  for (const d of splitColumnDefs(body)) {
+    const pk = /^primary\s+key\s*\(\s*([^),]+?)\s*\)/i.exec(d);
+    if (pk) { pkColumn = takeName(pk[1].trim()).name; continue; }
+    if (/^(primary|unique|foreign|constraint|check)\b/i.test(d)) continue;
+    const { name, rest } = takeName(d);
+    const integer = /^integer\b/i.test(rest);
+    cols.push({ name, integer, rowid: integer && /\bprimary\s+key\b/i.test(rest), def: defaultOf(rest) });
+  }
+  // Table-level PRIMARY KEY(col) is a rowid alias too, when col is declared INTEGER.
+  const pkCol = cols.find((c) => c.name === pkColumn);
+  if (pkCol && pkCol.integer) pkCol.rowid = true;
+  return cols;
 }
 
 // All rows of `table` as objects keyed by column name.
@@ -154,8 +243,12 @@ function readTable(file, table) {
   try {
     const master = [...db.scan(1)].find((r) => r[0] === 'table' && r[1] === table);
     if (!master) return [];
-    const cols = columnNames(master[4]);
-    return [...db.scan(master[3])].map((r) => Object.fromEntries(cols.map((c, i) => [c, r[i] ?? null])));
+    const cols = parseColumns(master[4]);
+    return [...db.scan(master[3])].map((r) => Object.fromEntries(cols.map((c, i) => {
+      if (i >= r.length) return [c.name, c.def]; // column added later: old rows read its default
+      if (c.rowid && r[i] === null) return [c.name, r.rowid];
+      return [c.name, r[i] ?? null];
+    })));
   } finally {
     db.close();
   }

@@ -3,30 +3,27 @@ const fsp = fs.promises;
 const path = require('path');
 const { shell, dialog } = require('electron');
 const paths = require('./paths');
+const { safeRelPath, segmentProblem } = require('./safe');
 
 const MAX_TEXT_BYTES = 2 * 1024 * 1024; // larger files aren't opened in the built-in editor
 const MAX_SEARCH_RESULTS = 300;
 const MAX_SEARCH_VISITS = 60000;
 
-// Resolves a relative path against an instance's .minecraft directory and
-// guarantees the result cannot escape it (blocks "../../" traversal).
+// Resolves a relative path against an instance's .minecraft directory and guarantees the result cannot escape it. Every segment is
+// checked as Windows will see it (safe.safeRelPath): "x.bat." / "x.bat " / "a.txt:x.exe" would otherwise reach ShellExecute as x.bat.
+// Only builds that exist: an unknown id must not create instances/<id> (paths.knownInstanceGameDir).
 function resolveSafe(instanceId, relPath) {
-  const root = paths.instanceGameDir(instanceId);
-  const target = path.normalize(path.join(root, relPath || ''));
-  if (target !== root && !target.startsWith(root + path.sep)) {
-    throw new Error('Недопустимый путь');
-  }
+  const root = paths.knownInstanceGameDir(instanceId);
   // (Symlinks/junctions the user made themselves — e.g. saves/ on another drive — are
   // deliberately followed: an archive can't create them, so they're not an attack path.)
-  return target;
+  return safeRelPath(root, relPath == null ? '' : relPath);
 }
 
-// A single file/folder name (no separators, no traversal, nothing Windows rejects).
+// A single file/folder name (no separators, no traversal, nothing Windows rejects or rewrites).
 function assertValidName(name) {
-  const n = String(name || '').trim();
-  if (!n || n === '.' || n === '..' || /[\\/:*?"<>|\x00-\x1f]/.test(n) || /[. ]$/.test(n)) {
-    throw new Error('Недопустимое имя. Нельзя использовать символы \\ / : * ? " < > | и заканчивать точкой или пробелом.');
-  }
+  const n = typeof name === 'string' ? name.trim() : '';
+  const problem = segmentProblem(n);
+  if (problem) throw new Error(`Недопустимое имя. ${problem}.`);
   return n;
 }
 
@@ -56,7 +53,7 @@ async function listDir(instanceId, relPath) {
 // huge world folder can't stall the app).
 async function searchEntries(instanceId, relPath, query) {
   const root = resolveSafe(instanceId, relPath);
-  const gameRoot = paths.instanceGameDir(instanceId);
+  const gameRoot = paths.knownInstanceGameDir(instanceId);
   const q = String(query || '').trim().toLowerCase();
   if (!q) return { results: [], truncated: false };
   const results = [];
@@ -98,15 +95,16 @@ async function searchEntries(instanceId, relPath, query) {
 
 async function deleteEntry(instanceId, relPath) {
   const target = resolveSafe(instanceId, relPath);
-  if (target === paths.instanceGameDir(instanceId)) throw new Error('Нельзя удалить корневую папку');
+  if (target === path.resolve(paths.knownInstanceGameDir(instanceId))) throw new Error('Нельзя удалить корневую папку');
   await fsp.rm(target, { recursive: true, force: true });
 }
 
 async function renameEntry(instanceId, relPath, newName) {
   const target = resolveSafe(instanceId, relPath);
-  if (target === paths.instanceGameDir(instanceId)) throw new Error('Нельзя переименовать корневую папку');
+  const root = path.resolve(paths.knownInstanceGameDir(instanceId));
+  if (target === root) throw new Error('Нельзя переименовать корневую папку');
   const dest = path.join(path.dirname(target), assertValidName(newName));
-  resolveSafe(instanceId, path.relative(paths.instanceGameDir(instanceId), dest)); // stays inside the instance
+  resolveSafe(instanceId, path.relative(root, dest)); // stays inside the instance
   if (dest.toLowerCase() !== target.toLowerCase() && fs.existsSync(dest)) {
     throw new Error('Файл или папка с таким именем уже существуют');
   }
@@ -168,13 +166,29 @@ async function writeText(instanceId, relPath, { content, bom, eol, backup }) {
   return { size: stat.size, mtime: stat.mtimeMs };
 }
 
-// Files an instance can hold that Windows would *run* when opened (a downloaded
-// modpack can contain anything). They are shown in Explorer instead of started.
-const RUNNABLE_RE = /\.(exe|com|bat|cmd|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|msi|msp|scr|pif|lnk|hta|cpl|reg|jar|sh|appref-ms|url)$/i;
+// A downloaded modpack can contain anything, and the window may be an XSS: a file is handed to the OS (ShellExecute = "run it with
+// whatever is associated") only when its type is on this list of things that are read, not run. A deny-list of runnable types was always
+// one extension short (.msc, .application, .settingcontent-ms, .library-ms, ...). Everything else is shown in Explorer instead.
+// html/htm/svg/xml are left out on purpose: they open in a browser and can run script (XSLT for xml) from a local file.
+const OPENABLE_EXT = new Set([
+  'txt', 'log', 'json', 'json5', 'toml', 'cfg', 'conf', 'properties', 'ini', 'yml', 'yaml', 'md', 'csv', 'snbt', 'mcmeta', 'lang',
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp',
+  'zip',
+]);
+
+// The name as Windows will treat it: a trailing dot/space is dropped by ShellExecute (x.bat. runs x.bat), ':' names an NTFS stream.
+function isOpenable(filePath) {
+  const name = path.basename(String(filePath));
+  if (/[. ]$/.test(name) || name.includes(':')) return false;
+  const dot = name.lastIndexOf('.');
+  return dot > 0 && OPENABLE_EXT.has(name.slice(dot + 1).toLowerCase());
+}
 
 async function openEntry(instanceId, relPath) {
   const target = resolveSafe(instanceId, relPath);
-  if (RUNNABLE_RE.test(target)) {
+  let isDir = false;
+  try { isDir = (await fsp.stat(target)).isDirectory(); } catch { /* missing: openPath reports it */ }
+  if (!isDir && !isOpenable(target)) {
     shell.showItemInFolder(target);
     return;
   }
@@ -201,9 +215,13 @@ async function addFiles(instanceId, relPath, win) {
   return copyIn(instanceId, relPath, result.filePaths, dir);
 }
 
-// Copies files/folders (absolute paths, e.g. dropped from Explorer) into a
-// folder of the instance, never overwriting: a name clash becomes "name (2)".
+// Copies files/folders into a folder of the instance, never overwriting: a name clash becomes "name (2)".
+// `sources` are paths from the main process's own dialog or from files dropped on the window — the preload turns the dropped File
+// objects into paths itself (webUtils.getPathForFile), the page never passes a path string here (see preload.js droppedPaths).
 async function copyIn(instanceId, relPath, sources, resolvedDir) {
+  if (!Array.isArray(sources) || sources.length > 500 || !sources.every((s) => typeof s === 'string' && path.isAbsolute(s))) {
+    throw new Error('Некорректный список файлов');
+  }
   const dir = resolvedDir || resolveSafe(instanceId, relPath);
   await fsp.mkdir(dir, { recursive: true });
   const added = [];
@@ -234,4 +252,5 @@ module.exports = {
   revealEntry,
   addFiles,
   copyIn,
+  isOpenable,
 };

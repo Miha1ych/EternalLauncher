@@ -12,6 +12,7 @@ const REASONS = {
   device: 'Лицензия выдана для другого компьютера — войдите снова.',
   clock: 'Системное время сбито назад — исправьте его и войдите снова.',
   invalid: 'Лицензия повреждена — войдите снова.',
+  device_unknown: 'Не удалось распознать компьютер — подождите минуту и попробуйте снова.',
 };
 const SITE = 'https://aestmc.ru';
 const TG_POLL_MS = 2500; // the site allows 600 status requests per 10 minutes from one address: this uses ~240

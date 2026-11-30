@@ -163,9 +163,12 @@ export default function ProjectFinder({ instance, onClose, onInstalled }) {
         // Loader disambiguation only makes sense for mods — resource packs
         // and shaders aren't loader-specific, any file matching the game
         // version works.
-        const file = (type === 'mod'
-          ? filesRes.files.find((f) => (f.gameVersions || []).some((g) => g.toLowerCase() === instance.loader))
-          : null) || filesRes.files[0];
+        // Для мода файл обязан подходить по загрузчику сборки: файл под чужой загрузчик (раньше брался files[0]) сборка не загрузит.
+        // Из подходящих берем релиз (releaseType 1), иначе первый (список приходит от новых к старым).
+        const candidates = type === 'mod'
+          ? filesRes.files.filter((f) => (f.gameVersions || []).some((g) => g.toLowerCase() === instance.loader))
+          : filesRes.files;
+        const file = candidates.find((f) => f.releaseType === 1) || candidates[0];
         if (!file) throw new Error('Нет файла под эту сборку');
         const res = await window.api.curseforge.installMod(instance.id, hit.project_id, file.id, type);
         if (!res.ok) throw new Error(res.error);

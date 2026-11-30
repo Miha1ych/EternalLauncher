@@ -9,6 +9,19 @@ const MAX_PARALLEL = 3;
 
 const DIM_LABELS = { overworld: 'Обычный мир', nether: 'Незер', end: 'Энд' };
 
+// Готовая плитка - картинка региона 512x512 (~1 МБ в памяти). Без потолка карта большого мира росла бы без предела;
+// держим последние нарисованные (Map хранит порядок вставки, draw переставляет видимые в конец).
+const MAX_TILES = 200;
+
+function trimTiles(map) {
+  let count = 0;
+  for (const t of map.values()) if (t.img) count += 1;
+  for (const [key, t] of map) {
+    if (count <= MAX_TILES) break;
+    if (t.img) { map.delete(key); count -= 1; }
+  }
+}
+
 function clamp(v, lo, hi) {
   return Math.min(hi, Math.max(lo, v));
 }
@@ -80,6 +93,9 @@ export default function WorldMapModal({ instanceId, world, onClose }) {
       const key = `${dim}:${r.rx}:${r.rz}`;
       const tile = tiles.current.get(key);
       if (tile?.img) {
+        // видимая плитка - самая «свежая» в Map: вытесняются те, что давно не рисовались
+        tiles.current.delete(key);
+        tiles.current.set(key, tile);
         ctx.drawImage(tile.img, Math.floor(sx), Math.floor(sz), Math.ceil(px) + 1, Math.ceil(px) + 1);
       } else if (!tile) {
         wanted.push({ key, r, d: Math.hypot(r.rx * REGION + 256 - x, r.rz * REGION + 256 - z) });
@@ -173,7 +189,14 @@ export default function WorldMapModal({ instanceId, world, onClose }) {
           const img = new Image();
           img.onload = () => {
             tiles.current.set(key, { img, status: 'done' });
+            trimTiles(tiles.current);
             stats.current.ok += 1;
+            requestDraw();
+          };
+          img.onerror = () => {
+            // без этого плитка оставалась бы «loading» навсегда (серый квадрат, повторно не запрашивается)
+            tiles.current.set(key, { img: null, status: 'empty' });
+            setTileError('Не удалось показать часть карты');
             requestDraw();
           };
           img.src = res.dataUrl;

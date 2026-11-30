@@ -11,7 +11,7 @@ import h5 from '../assets/hearts/heart_5.png';
 const FRAMES = [h0, h1, h2, h3, h4, h5];
 const RATE = 2.2; // сердечек в секунду
 
-export default function HeartParticles({ className }) {
+export default function HeartParticles({ className, sizeScale = 1 }) {
   const canvasRef = useRef(null);
 
   useEffect(() => {
@@ -69,7 +69,7 @@ export default function HeartParticles({ className }) {
         const frame = images[Math.min(FRAMES.length - 1, Math.floor(t * FRAMES.length))];
         const alpha = Math.min(1, p.age / 0.2) * (t > 0.7 ? Math.max(0, (1 - t) / 0.3) : 1);
         if (!frame.complete || !frame.naturalWidth) continue;
-        const s = p.size * 8;
+        const s = Math.max(1, Math.round(p.size * sizeScale)) * 8;
         const x = p.x + Math.sin(p.age * 2.4 + p.phase) * p.sway - s / 2;
         ctx.globalAlpha = alpha;
         ctx.drawImage(frame, Math.round(x), Math.round(p.y - s / 2), s, s);
@@ -79,7 +79,7 @@ export default function HeartParticles({ className }) {
     }
     raf = requestAnimationFrame(tick);
     return () => { cancelAnimationFrame(raf); ro.disconnect(); };
-  }, []);
+  }, [sizeScale]);
 
   return <canvas ref={canvasRef} className={className} />;
 }

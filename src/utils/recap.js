@@ -37,8 +37,7 @@ export const recapYear = (now) => (now.getMonth() === 0 ? now.getFullYear() - 1 
 export function computeRecap(sessions, instances, now = new Date()) {
   const year = recapYear(now);
   const from = new Date(year, 0, 1).getTime();
-  // до конца года; в течение года — до сейчас (сессия, идущая прямо сейчас, тоже не теряется)
-  const to = year < now.getFullYear() ? new Date(year + 1, 0, 1).getTime() : now.getTime() + HOUR;
+  const to = Math.min(new Date(year + 1, 0, 1).getTime(), now.getTime());
   const byInst = new Map();
   const byVersion = new Map();
   const byLoader = new Map();
@@ -53,20 +52,22 @@ export function computeRecap(sessions, instances, now = new Date()) {
 
   for (const s of Array.isArray(sessions) ? sessions : []) {
     if (!s || !Number.isFinite(s.start) || !Number.isFinite(s.durationMs) || s.durationMs <= 0) continue;
-    if (s.start < from || s.start >= to) continue;
+    const start = Math.max(from, s.start);
+    const end = Math.min(to, s.start + s.durationMs);
+    if (!(end > start)) continue;
+    const durationMs = end - start;
     count += 1;
-    total += s.durationMs;
-    if (!longest || s.durationMs > longest.durationMs) longest = { start: s.start, durationMs: s.durationMs, instanceId: s.instanceId };
-    byInst.set(s.instanceId, (byInst.get(s.instanceId) || 0) + s.durationMs);
+    total += durationMs;
+    if (!longest || durationMs > longest.durationMs) longest = { start, durationMs, instanceId: s.instanceId };
+    byInst.set(s.instanceId, (byInst.get(s.instanceId) || 0) + durationMs);
     const inst = info.get(s.instanceId);
     if (inst) {
-      if (inst.mcVersion) byVersion.set(inst.mcVersion, (byVersion.get(inst.mcVersion) || 0) + s.durationMs);
+      if (inst.mcVersion) byVersion.set(inst.mcVersion, (byVersion.get(inst.mcVersion) || 0) + durationMs);
       const loader = inst.loader || 'vanilla';
-      byLoader.set(loader, (byLoader.get(loader) || 0) + s.durationMs);
+      byLoader.set(loader, (byLoader.get(loader) || 0) + durationMs);
     }
     // время делится по часам, в которые игра действительно шла (сессия может пересекать полночь)
-    let t = s.start;
-    const end = s.start + s.durationMs;
+    let t = start;
     while (t < end) {
       const d = new Date(t);
       const hourEnd = new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours() + 1).getTime();
@@ -74,7 +75,7 @@ export function computeRecap(sessions, instances, now = new Date()) {
       if (chunk <= 0) break;
       hours[d.getHours()] += chunk;
       weekdays[(d.getDay() + 6) % 7] += chunk;
-      if (d.getFullYear() === year) months[d.getMonth()] += chunk;
+      months[d.getMonth()] += chunk;
       const k = dayKey(d);
       days.set(k, (days.get(k) || 0) + chunk);
       t += chunk;
@@ -118,6 +119,7 @@ export function computeRecap(sessions, instances, now = new Date()) {
     total,
     count,
     activeDays: days.size,
+    days,
     average: count ? total / count : 0,
     longest,
     longestName: longest ? (info.get(longest.instanceId)?.name || 'Удалённая сборка') : '',

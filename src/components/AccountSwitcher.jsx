@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { UserIcon, CheckIcon, CloseIcon, PlusIcon } from './Icons.jsx';
+import { CheckIcon, CloseIcon, PlusIcon } from './Icons.jsx';
 import AccountFace from './AccountFace.jsx';
 import OfflineAddForm from './OfflineAddForm.jsx';
 

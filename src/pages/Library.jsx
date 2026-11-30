@@ -5,7 +5,6 @@ import DownloadTile from '../components/DownloadTile.jsx';
 import CreateInstanceModal from '../components/CreateInstanceModal.jsx';
 import CreateFolderModal from '../components/CreateFolderModal.jsx';
 import ImportPackButton, { pickAndImportPack } from '../components/ImportPackButton.jsx';
-import MergeIntoFolderModal from '../components/MergeIntoFolderModal.jsx';
 import { createPortal } from 'react-dom';
 import { useContextMenuDismiss, clampMenuPos } from '../hooks/useContextMenuDismiss.js';
 import ImportLauncherModal from '../components/ImportLauncherModal.jsx';
@@ -572,11 +571,11 @@ export default function Library({
       {selectionActive && <div className="library-selection-bar-spacer" />}
 
       {mergePair && (
-        <MergeIntoFolderModal
+        <CreateFolderModal
           instanceA={mergePair[0]}
           instanceB={mergePair[1]}
           onClose={() => setMergePair(null)}
-          onMerged={handleMerged}
+          onCreated={handleMerged}
         />
       )}
 

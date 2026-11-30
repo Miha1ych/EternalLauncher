@@ -10,6 +10,7 @@ const PROD_CSP = [
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https:",
   "font-src 'self' data:",
+  "media-src 'self'",
   "connect-src 'self' https:",
   "worker-src 'self' blob:",
   "object-src 'none'",

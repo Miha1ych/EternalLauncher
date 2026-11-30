@@ -96,14 +96,23 @@ async function listInstanceServers(instanceId) {
   return results;
 }
 
+// For a caller that is about to WRITE: a servers.dat we cannot read is an error, never an empty list
+// (writing it back would replace the player's whole server list with one entry).
+function readServersForWrite(instanceId) {
+  const cur = readServersStrict(instanceId);
+  if (!cur.ok) throw new Error('Не удалось прочитать servers.dat — файл не тронут');
+  return cur.list;
+}
+
 function addServer(instanceId, address, name) {
-  const raw = readServersRaw(instanceId);
-  raw.push({ ip: address, name: name || address, acceptTextures: 1 });
+  const raw = readServersForWrite(instanceId);
+  // No acceptTextures: absent means the game asks about the server's resource pack; 1 would accept it silently.
+  raw.push({ ip: address, name: name || address });
   writeServersRaw(instanceId, raw);
 }
 
 function deleteServer(instanceId, index) {
-  const raw = readServersRaw(instanceId);
+  const raw = readServersForWrite(instanceId);
   if (index < 0 || index >= raw.length) return;
   const [removed] = raw.splice(index, 1);
   writeServersRaw(instanceId, raw);

@@ -11,6 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const { promisify } = require('util');
+const { safeRelPath } = require('./safe');
 
 const inflateRaw = promisify(zlib.inflateRaw);
 const fsp = fs.promises;
@@ -40,24 +41,32 @@ async function entryData(entry) {
 }
 
 // Entries under any of `prefixes` ('' = the whole archive) -> [{ entry, dest }].
-// Where two entries map to the same file the later one wins (same as writing
-// them in order), anything that would land outside the instance folder is
-// skipped, and `skip(rel)` can leave chosen paths out (rel uses '/').
+// Where two entries map to the same file, a LATER PREFIX wins (.mrpack: client-overrides/ over overrides/ - decided by the order of
+// `prefixes`, never by the order of entries in the zip); within one prefix the later entry wins. On Windows names differing only in case
+// are one file. Anything that would land outside the instance folder is skipped, and `skip(rel)` can leave chosen paths out (rel uses '/').
 function collectOverrideJobs(zip, prefixes, gameDir, { skip } = {}) {
   const root = path.resolve(gameDir) + path.sep;
-  const byDest = new Map();
-  for (const entry of zip.getEntries()) {
-    if (entry.isDirectory) continue;
-    const name = entry.entryName.replace(/\\/g, '/');
-    const prefix = prefixes.find((p) => name.startsWith(p));
-    if (prefix === undefined) continue;
-    const rel = name.substring(prefix.length);
-    if (!rel || (skip && skip(rel))) continue;
-    const dest = path.resolve(gameDir, rel);
-    if (!dest.startsWith(root)) continue;
-    byDest.set(dest, entry);
+  const keyOf = (dest) => (process.platform === 'win32' ? dest.toLowerCase() : dest);
+  const byDest = new Map(); // key -> { entry, dest }
+  const files = zip.getEntries().filter((e) => !e.isDirectory).map((entry) => ({ entry, name: entry.entryName.replace(/\\/g, '/') }));
+  for (const prefix of prefixes) {
+    for (const { entry, name } of files) {
+      if (!name.startsWith(prefix)) continue;
+      const rel = name.substring(prefix.length);
+      if (!rel || (skip && skip(rel))) continue;
+      let dest;
+      try {
+        dest = entry.writeTo ? safeRelPath(gameDir, rel) : path.resolve(gameDir, rel);
+      } catch {
+        continue;
+      }
+      if (!dest.startsWith(root)) continue;
+      const key = keyOf(dest);
+      byDest.delete(key); // re-inserted: the order of jobs follows the winner
+      byDest.set(key, { entry, dest });
+    }
   }
-  return [...byDest].map(([dest, entry]) => ({ entry, dest }));
+  return [...byDest.values()];
 }
 
 async function extractJobs(jobs, { control, onProgress } = {}) {
@@ -73,9 +82,14 @@ async function extractJobs(jobs, { control, onProgress } = {}) {
       const job = jobs[next]; // eslint-disable-line no-plusplus
       next += 1;
       if (!job) return;
-      const data = await entryData(job.entry);
-      await fsp.mkdir(path.dirname(job.dest), { recursive: true });
-      await fsp.writeFile(job.dest, data);
+      if (job.entry.writeTo) {
+        await fsp.mkdir(path.dirname(job.dest), { recursive: true });
+        await job.entry.writeTo(job.dest);
+      } else {
+        const data = await entryData(job.entry);
+        await fsp.mkdir(path.dirname(job.dest), { recursive: true });
+        await fsp.writeFile(job.dest, data);
+      }
       done += 1;
       const now = Date.now();
       if (now - lastReport > 120 || done === total) {
@@ -85,7 +99,9 @@ async function extractJobs(jobs, { control, onProgress } = {}) {
     }
   }
 
-  await Promise.all(Array.from({ length: Math.min(WORKERS, Math.max(1, total)) }, worker));
+  // Local imports write one file at a time so cancellation/error cleanup never races another write.
+  const workers = jobs[0]?.entry.writeTo ? 1 : Math.min(WORKERS, Math.max(1, total));
+  await Promise.all(Array.from({ length: workers }, worker));
 }
 
-module.exports = { collectOverrideJobs, extractJobs, entryData };
+module.exports = { collectOverrideJobs, extractJobs, entryData, MAX_ENTRY_BYTES };

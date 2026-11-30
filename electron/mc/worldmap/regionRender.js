@@ -38,7 +38,8 @@ function openChunk(root) {
   const sectionsRaw = level.sections || level.Sections;
   if (!Array.isArray(sectionsRaw)) return null;
   const status = level.Status || root.Status;
-  if (status && !/full$/.test(status)) return null; // half-generated chunk
+  // 1.13-1.17 mark a finished chunk 'full' (or 'fullchunk' pre-1.13 style); 1.14+ keeps 'postprocessed' on chunks that are complete too.
+  if (status && !/(full|postprocessed|fullchunk)$/.test(status)) return null; // half-generated chunk
 
   const minY = dataVersion >= DV_1_18 ? (typeof level.yPos === 'number' ? level.yPos * 16 : -64) : 0;
   const sections = new Map(); // section Y -> { palette, indices|null }
@@ -111,12 +112,14 @@ function renderRegion(fileBuf, dimension = 'overworld') {
       const chunk = openChunk(root);
       if (!chunk) continue;
       if (chunk.dataVersion < DV_1_13) { unsupported += 1; continue; }
-      chunks += 1;
 
       const nether = dimension === 'nether';
       const topFallback = nether ? 120 : chunk.minY + (chunk.is118 ? 383 : 255);
       const floorY = chunk.minY;
 
+      // One corrupt chunk (short BlockStates, bad palette) must not blank the whole region: the columns it
+      // already drew stay, the rest of it stays transparent, and its neighbours render normally.
+      try {
       for (let lz = 0; lz < 16; lz++) {
         for (let lx = 0; lx < 16; lx++) {
           let y = null;
@@ -163,6 +166,10 @@ function renderRegion(fileBuf, dimension = 'overworld') {
           rgba[i * 4 + 2] = col[2];
           rgba[i * 4 + 3] = 255;
         }
+      }
+      chunks += 1;
+      } catch {
+        continue;
       }
     }
   }

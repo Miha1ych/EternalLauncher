@@ -13,21 +13,23 @@ function metaFile() {
   return path.join(skinsDir(), 'skins.json');
 }
 
-function loadMeta() {
+function loadMeta({ strict = false } = {}) {
   try {
     return JSON.parse(fs.readFileSync(metaFile(), 'utf8'));
-  } catch {
+  } catch (err) {
+    if (strict && err.code !== 'ENOENT') throw err;
     return [];
   }
 }
 
 function saveMeta(list) {
-  fs.writeFileSync(metaFile(), JSON.stringify(list, null, 2));
+  const file = metaFile();
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(list, null, 2));
+  fs.renameSync(tmp, file);
 }
 
-// The nine skins Minecraft itself hands out by default (Steve, Alex, Ari, Efe, Kai, Makena, Noor, Sunny, Zuri): a newcomer with no skin of
-// their own sees a character at once instead of an empty stage. Put into an EMPTY library once (a marker file remembers it, so skins the
-// player deletes do not come back; a library that already has skins is left alone). The arm model is the one the game gives each of them.
+// Seed the library once so players can delete these just like imported skins.
 const DEFAULT_SKINS = [
   ['steve', 'Steve', 'classic'], ['alex', 'Alex', 'slim'], ['ari', 'Ari', 'classic'], ['efe', 'Efe', 'slim'], ['kai', 'Kai', 'classic'],
   ['makena', 'Makena', 'slim'], ['noor', 'Noor', 'slim'], ['sunny', 'Sunny', 'classic'], ['zuri', 'Zuri', 'classic'],
@@ -36,22 +38,28 @@ const defaultsDir = () => path.join(__dirname, '..', 'assets', 'default-skins');
 let defaultsChecked = false;
 function ensureDefaultSkins() {
   if (defaultsChecked) return;
-  defaultsChecked = true;
   try {
-    const marker = path.join(skinsDir(), '.vanilla-seeded');
-    if (fs.existsSync(marker)) return;
-    const list = loadMeta();
-    if (list.length === 0) {
+    const dir = skinsDir();
+    const marker = path.join(dir, '.vanilla-seeded-v2');
+    if (fs.existsSync(marker)) {
+      defaultsChecked = true;
+      return;
+    }
+    const list = loadMeta({ strict: true });
+    // The old marker also existed for libraries it skipped. An empty marked library had its defaults deleted.
+    const emptied = list.length === 0 && fs.existsSync(path.join(dir, '.vanilla-seeded'));
+    if (!emptied && !list.some((skin) => skin.vanilla)) {
       const now = Date.now();
       DEFAULT_SKINS.forEach(([key, name, variant], i) => {
         const id = crypto.randomUUID();
-        const fileName = `${id}.png`;
-        fs.copyFileSync(path.join(defaultsDir(), `${key}.png`), path.join(skinsDir(), fileName));
+        const fileName = `vanilla-${key}.png`;
+        fs.copyFileSync(path.join(defaultsDir(), `${key}.png`), path.join(dir, fileName));
         list.push({ id, name, variant, file: fileName, addedAt: now - i, vanilla: key });
       });
       saveMeta(list);
     }
     fs.writeFileSync(marker, '1');
+    defaultsChecked = true;
   } catch { /* the library simply stays as it is */ }
 }
 
@@ -65,7 +73,7 @@ function listSkins() {
       /* file missing — skip preview */
     }
     return { ...s, dataUrl };
-  }).filter((s) => s.dataUrl);
+  }).filter((s) => s.dataUrl).sort((a, b) => Number(Boolean(a.vanilla)) - Number(Boolean(b.vanilla)));
 }
 
 const MAX_SKIN_BYTES = 1024 * 1024;

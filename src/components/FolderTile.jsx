@@ -6,6 +6,7 @@ import {
 import { useContextMenuDismiss, clampMenuPos } from '../hooks/useContextMenuDismiss.js';
 import { getInstanceSize } from '../utils/instanceSizes.js';
 import { formatBytes } from '../utils/formatBytes.js';
+import FolderSettingsModal from './FolderSettingsModal.jsx';
 
 export default function FolderTile({
   folder, count, instanceIds = [], settings, onOpen, onDropInstance, onRenamed, onDeleted,
@@ -29,6 +30,7 @@ export default function FolderTile({
   }, [showWeight, idsKey]);
 
   const [menuPos, setMenuPos] = useState(null);
+  const [showSettings, setShowSettings] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [nameDraft, setNameDraft] = useState(folder.name);
   const [dragOver, setDragOver] = useState(false);
@@ -53,11 +55,9 @@ export default function FolderTile({
     if (res.ok) onRenamed?.(res.folder);
   }
 
-  async function handleSetIcon() {
+  function openSettings() {
     setMenuPos(null);
-    const res = await window.api.folders.setIcon(folder.id);
-    if (res.ok) onRenamed?.(res.folder);
-    else if (!res.canceled && res.error) alert(res.error);
+    setShowSettings(true);
   }
 
   async function handleDelete() {
@@ -87,70 +87,76 @@ export default function FolderTile({
   }
 
   return (
-    <div
-      className={`instance-tile folder-tile ${dragOver ? 'drag-over' : ''}`}
-      role="button"
-      tabIndex={0}
-      draggable
-      onDragStart={(e) => {
-        e.dataTransfer.setData('application/x-voxel-folder', folder.id);
-        e.dataTransfer.effectAllowed = 'move';
-      }}
-      onClick={renaming ? undefined : onOpen}
-      onKeyDown={(e) => { if (!renaming && (e.key === 'Enter' || e.key === ' ')) onOpen?.(); }}
-      onContextMenu={handleContextMenu}
-      onDragOver={handleDragOver}
-      onDragLeave={() => setDragOver(false)}
-      onDrop={handleDrop}
-    >
-      <span
-        className={`instance-tile-pin ${folder.pinned ? 'active' : ''}`}
-        onClick={togglePin}
-        title={folder.pinned ? 'Открепить' : 'Закрепить сверху'}
+    <>
+      <div
+        className={`instance-tile folder-tile ${dragOver ? 'drag-over' : ''}`}
+        role="button"
+        tabIndex={0}
+        draggable
+        onDragStart={(e) => {
+          e.dataTransfer.setData('application/x-voxel-folder', folder.id);
+          e.dataTransfer.effectAllowed = 'move';
+        }}
+        onClick={renaming ? undefined : onOpen}
+        onKeyDown={(e) => { if (!renaming && (e.key === 'Enter' || e.key === ' ')) onOpen?.(); }}
+        onContextMenu={handleContextMenu}
+        onDragOver={handleDragOver}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={handleDrop}
       >
-        <PinIcon width={13} height={13} />
-      </span>
-      <div className="instance-tile-icon folder-tile-icon">
-        {folder.icon ? <img src={folder.icon} alt="" /> : <FolderIcon width={44} height={44} />}
-      </div>
-      <div className="instance-tile-text">
-        {renaming ? (
-          <input
-            autoFocus
-            className="folder-tile-rename-input"
-            value={nameDraft}
-            onChange={(e) => setNameDraft(e.target.value)}
-            onBlur={commitRename}
-            onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); if (e.key === 'Escape') setRenaming(false); }}
-            onClick={(e) => e.stopPropagation()}
-          />
-        ) : (
-          <div className="instance-tile-name" title={folder.name}>{folder.name}</div>
-        )}
-        {!showStats && <div className="instance-tile-meta">{count} {countLabel(count)}</div>}
-        {(showStats || showWeight) && (
-          <div className="instance-tile-extra folder-extra">
-            {showStats && <div><span>Сборок</span>{' '}{count}</div>}
-            {showWeight && <div><span>Вес</span>{' '}{totalBytes != null ? formatBytes(totalBytes) : '…'}</div>}
-          </div>
-        )}
-      </div>
+        <span
+          className={`instance-tile-pin ${folder.pinned ? 'active' : ''}`}
+          onClick={togglePin}
+          title={folder.pinned ? 'Открепить' : 'Закрепить сверху'}
+        >
+          <PinIcon width={13} height={13} />
+        </span>
+        <div className="instance-tile-icon folder-tile-icon">
+          {folder.icon ? <img src={folder.icon} alt="" /> : <FolderIcon width={44} height={44} />}
+        </div>
+        <div className="instance-tile-text">
+          {renaming ? (
+            <input
+              autoFocus
+              className="folder-tile-rename-input"
+              value={nameDraft}
+              onChange={(e) => setNameDraft(e.target.value)}
+              onBlur={commitRename}
+              onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); if (e.key === 'Escape') setRenaming(false); }}
+              onClick={(e) => e.stopPropagation()}
+            />
+          ) : (
+            <div className="instance-tile-name" title={folder.name}>{folder.name}</div>
+          )}
+          {!showStats && <div className="instance-tile-meta">{count} {countLabel(count)}</div>}
+          {(showStats || showWeight) && (
+            <div className="instance-tile-extra folder-extra">
+              {showStats && <div><span>Сборок</span>{' '}{count}</div>}
+              {showWeight && <div><span>Вес</span>{' '}{totalBytes != null ? formatBytes(totalBytes) : '…'}</div>}
+            </div>
+          )}
+        </div>
 
-      {menuPos && createPortal(
-        <div className="tile-context-menu" ref={menuRef} style={{ left: menuPos.x, top: menuPos.y }} onClick={(e) => e.stopPropagation()}>
-          <button className="tab-bar-btn" onClick={(e) => { e.stopPropagation(); startRename(); }}>
-            <GearIcon width={15} height={15} /> Переименовать
-          </button>
-          <button className="tab-bar-btn" onClick={(e) => { e.stopPropagation(); handleSetIcon(); }}>
-            <FolderIcon width={15} height={15} /> Сменить иконку
-          </button>
-          <button className="tab-bar-btn" style={{ color: 'var(--danger)' }} onClick={(e) => { e.stopPropagation(); handleDelete(); }}>
-            <TrashIcon width={15} height={15} /> Удалить папку
-          </button>
-        </div>,
-        document.body
+        {menuPos && createPortal(
+          <div className="tile-context-menu" ref={menuRef} style={{ left: menuPos.x, top: menuPos.y }} onClick={(e) => e.stopPropagation()}>
+            <button className="tab-bar-btn" onClick={(e) => { e.stopPropagation(); startRename(); }}>
+              <GearIcon width={15} height={15} /> Переименовать
+            </button>
+            <button className="tab-bar-btn" onClick={(e) => { e.stopPropagation(); openSettings(); }}>
+              <GearIcon width={15} height={15} /> Настройки папки
+            </button>
+            <button className="tab-bar-btn" style={{ color: 'var(--danger)' }} onClick={(e) => { e.stopPropagation(); handleDelete(); }}>
+              <TrashIcon width={15} height={15} /> Удалить папку
+            </button>
+          </div>,
+          document.body
+        )}
+      </div>
+      {showSettings && createPortal(
+        <FolderSettingsModal folder={folder} onClose={() => setShowSettings(false)} onUpdated={onRenamed} />,
+        document.body,
       )}
-    </div>
+    </>
   );
 }
 

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { CloseIcon, CheckIcon } from './Icons.jsx';
 import { explainFailure, explainStatus } from '../utils/netError.js';
+import './ModPresetsModal.css';
 
 // Curated performance mods, per loader. `slugs` are Modrinth project slugs
 // tried in order (the first one that has a build for this Minecraft version
@@ -165,17 +166,17 @@ export default function OptimizeModal({ instance, onClose, onInstalled }) {
 
   return (
     <div className="modal-overlay" onClick={() => { if (!running) onClose(); }}>
-      <div className="modal optimize-modal" onClick={(e) => e.stopPropagation()}>
+      <div className="modal preset-mod-dialog" role="dialog" aria-modal="true" aria-labelledby="optimize-title" onClick={(e) => e.stopPropagation()}>
         <div className="schem-detail-header">
-          <h2 style={{ margin: 0 }}>Оптимизация</h2>
-          <button className="icon-btn" onClick={onClose} disabled={running}><CloseIcon /></button>
+          <h2 id="optimize-title">Оптимизация</h2>
+          <button className="icon-btn" aria-label="Закрыть" onClick={onClose} disabled={running}><CloseIcon /></button>
         </div>
-        <p className="settings-block-hint" style={{ marginTop: 0 }}>
+        <p className="settings-block-hint">
           Проверенные моды для FPS под {instance.loader} {instance.mcVersion}. Лаунчер найдёт на Modrinth подходящие версии
           и установит нужные зависимости; то, что уже стоит, пропустится.
         </p>
 
-        <div className="opt-list">
+        <div className="preset-mod-list">
           {items.map((m) => {
             const st = status[m.id];
             return (
@@ -202,7 +203,7 @@ export default function OptimizeModal({ instance, onClose, onInstalled }) {
           })}
         </div>
 
-        <div className="modal-actions" style={{ marginTop: 18 }}>
+        <div className="modal-actions">
           <button className="btn" onClick={onClose} disabled={running}>{finished ? 'Готово' : 'Отмена'}</button>
           <button className="btn btn-primary" onClick={install} disabled={running || chosen === 0}>
             {running ? 'Установка…' : `Установить (${chosen})`}
