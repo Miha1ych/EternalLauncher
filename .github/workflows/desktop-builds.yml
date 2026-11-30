@@ -15,7 +15,7 @@ jobs:
         include:
           - name: macOS Apple Silicon
             runner: macos-15
-            target: --mac dmg --arm64
+            target: --mac dmg --arm64 -c.mac.identity=- -c.mac.hardenedRuntime=false -c.mac.notarize=false
             artifact: macos-arm64
             files: release/*.dmg
           - name: Linux x64
@@ -35,6 +35,12 @@ jobs:
       - run: npm ci
       - run: npm run build:renderer
       - run: npx --no-install electron-builder ${{ matrix.target }} --publish never
+      - name: Verify Mac app signature
+        if: runner.os == 'macOS'
+        run: |
+          app="$(find release -type d -name 'Eternal Launcher.app' -print -quit)"
+          test -n "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
