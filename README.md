@@ -19,6 +19,10 @@
   <b>Скачать установщик для Windows: <a href="https://eternal-launcher.com/launcher">eternal-launcher.com/launcher</a></b>
 </p>
 
+<p align="center">
+  <img src="docs/screenshot.png" alt="Главный экран Eternal Launcher" width="900">
+</p>
+
 *Eternal Launcher is a Windows launcher for Minecraft (Electron + React): vanilla, Fabric, Forge, NeoForge, Quilt, Modrinth and CurseForge catalogs, Horizon (Rust) builds. Download: [eternal-launcher.com/launcher](https://eternal-launcher.com/launcher).*
 
 > Это неофициальный продукт, он не связан с Mojang Studios и Microsoft. Minecraft является товарным знаком Mojang Studios.
