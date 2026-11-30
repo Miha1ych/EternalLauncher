@@ -109,7 +109,7 @@ const LAUNCH_ARG = '--launch=';
 const launchIdFromArgv = (argv) => {
   const arg = argv.find((a) => a.startsWith(LAUNCH_ARG));
   const id = arg ? arg.slice(LAUNCH_ARG.length) : null;
-  return id && /^[0-9a-fA-F-]{8,64}$/.test(id) ? id : null; // instance ids are UUIDs
+  return id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? id : null; // instance ids are UUIDs
 };
 let pendingLaunchId = launchIdFromArgv(process.argv);
 
