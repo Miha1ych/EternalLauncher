@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <b>Скачать установщик для Windows: <a href="https://eternal-launcher.com/launcher">eternal-launcher.com/launcher</a></b>
+  <b>Скачать установщик для Windows, (Linux & macOS betta): <a href="https://eternal-launcher.com/launcher">eternal-launcher.com/launcher</a></b>
 </p>
 
 <p align="center">
